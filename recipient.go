@@ -2,12 +2,33 @@ package fee
 
 import (
 	"crypto/ecdh"
+	"crypto/hpke"
 	"errors"
 	"fmt"
 
 	"github.com/filecoin-project/go-fee/aeskw"
 	"github.com/filecoin-project/go-fee/cose"
 	"github.com/filecoin-project/go-fee/ecdhkw"
+	"github.com/filecoin-project/go-fee/hpkekw"
+)
+
+// algHPKEMLKEM1024P384 is the FEE private-use COSE algorithm id for an HPKE
+// Key Encryption recipient (draft-ietf-cose-hpke-27 §3.3) with the fixed
+// suite MLKEM1024-P384 / HKDF-SHA384 / AES-256-GCM, base mode (see
+// fee/hpkekw). No COSE identifier is registered for a hybrid post-quantum
+// HPKE suite, so this one is proposed for FRC-0120, next to the body
+// algorithm.
+const algHPKEMLKEM1024P384 int64 = -65794
+
+// HPKE recipient header labels. Both are scoped to algHPKEMLKEM1024P384, and
+// both match draft-ietf-cose-hpke-27 (whose values are assumed, pending IANA).
+const (
+	// labelHPKEEnc holds the HPKE encapsulated key, a byte string in the
+	// unprotected header.
+	labelHPKEEnc int64 = -4
+	// labelHPKEPSKID is the draft's psk_id. FEE uses base mode only, so a
+	// recipient carrying it is malformed.
+	labelHPKEPSKID int64 = -5
 )
 
 // COSE_Key parameters for the X25519 ephemeral public key an ECDH-ES+A256KW
@@ -35,8 +56,9 @@ const (
 // [DecryptWithCEK].
 //
 // Recipient is a sealed interface: the only implementations are the ones
-// constructed by [NewECDHESRecipient] and [NewA256KWRecipient], so the set of
-// key-wrap algorithms that can appear in a FEE envelope stays controlled.
+// constructed by [NewECDHESRecipient], [NewA256KWRecipient] and
+// [NewHPKERecipient], so the set of key-wrap algorithms that can appear in a
+// FEE envelope stays controlled.
 type Recipient interface {
 	// validate checks the recipient's invariants (a usable key and kid) without
 	// doing any wrapping, so Encrypt can reject a malformed recipient before it
@@ -157,6 +179,62 @@ func (r *a256kwRecipient) wrap(cek []byte) (*cose.Recipient, error) {
 			Unprotected: withKID(cose.Header{}.Set(cose.HeaderLabelAlg, cose.AlgA256KW), r.kid),
 		},
 		Ciphertext: wrapped,
+	}, nil
+}
+
+// hpkeRecipient wraps the CEK to a hybrid post-quantum HPKE public key.
+type hpkeRecipient struct {
+	pub hpke.PublicKey
+	kid []byte
+}
+
+// NewHPKERecipient returns a [Recipient] that wraps the CEK to pub with HPKE
+// in COSE-HPKE Key Encryption mode: KEM MLKEM1024-P384, KDF HKDF-SHA384, AEAD
+// AES-256-GCM. pub must be an MLKEM1024-P384 key (KEM id 0x0051), as built by
+// hpke.MLKEM1024P384().NewPublicKey from its 1665-byte encoding. The wrap holds
+// as long as either ML-KEM-1024 or ECDH over P-384 is unbroken.
+//
+// Unlike the other recipients, kid goes in the protected header, which the
+// HPKE key schedule binds, so a recipient cannot be relabelled to another key.
+// An empty kid is left out, as for the other recipients.
+//
+// The recipient adds about 1.7 KB to the envelope: the 1665-byte
+// encapsulated key and a 48-byte wrapped CEK.
+func NewHPKERecipient(kid []byte, pub hpke.PublicKey) Recipient {
+	return &hpkeRecipient{pub: pub, kid: kid}
+}
+
+func (r *hpkeRecipient) validate() error {
+	if r.pub == nil {
+		return errors.New("nil HPKE recipient public key")
+	}
+	if id := r.pub.KEM().ID(); id != hpkekw.KEMID {
+		return fmt.Errorf("HPKE recipient public key KEM is 0x%04x, want 0x%04x (MLKEM1024-P384)", id, hpkekw.KEMID)
+	}
+	return nil
+}
+
+func (r *hpkeRecipient) wrap(cek []byte) (*cose.Recipient, error) {
+	if err := r.validate(); err != nil {
+		return nil, err
+	}
+	protected := withKID(cose.Header{}.Set(cose.HeaderLabelAlg, algHPKEMLKEM1024P384), r.kid)
+	protectedBytes, err := cose.Headers{Protected: protected}.ProtectedBytes()
+	if err != nil {
+		return nil, fmt.Errorf("fee: serializing HPKE recipient protected header: %w", err)
+	}
+	// The next layer is the body, and chunked AES-256-GCM-STREAM is the only
+	// body algorithm FEE writes or accepts.
+	enc, ct, err := hpkekw.Wrap(r.pub, cek, protectedBytes, algChunkedAES256GCMStream)
+	if err != nil {
+		return nil, fmt.Errorf("fee: HPKE wrap: %w", err)
+	}
+	return &cose.Recipient{
+		Headers: cose.Headers{
+			Protected:   protected,
+			Unprotected: cose.Header{}.Set(labelHPKEEnc, enc),
+		},
+		Ciphertext: ct,
 	}, nil
 }
 

@@ -20,8 +20,9 @@ derived nonce. That gives streaming encryption and decryption with
 O(chunk size) memory, plus random-access decryption of any byte range at
 O(chunk size) cost. The content-encryption key (CEK) can be wrapped to any
 number of recipients — **ECDH-ES+A256KW** to an X25519 public key,
-**A256KW** under a pre-shared symmetric key, or managed entirely out of band —
-without re-encrypting the data.
+**HPKE** to a hybrid post-quantum MLKEM1024-P384 public key, **A256KW** under a
+pre-shared symmetric key, or managed entirely out of band — without
+re-encrypting the data.
 
 The wire format follows FRC-0120. This repo is pinned to FilOz's TypeScript
 implementation, `filecoin-encryption-envelope` in
@@ -34,7 +35,7 @@ implementation, `filecoin-encryption-envelope` in
 go get github.com/filecoin-project/go-fee
 ```
 
-Requires Go 1.25+. The package name is `fee` (the module path ends in
+Requires Go 1.26+ (for `crypto/hpke`). The package name is `fee` (the module path ends in
 `go-fee`), so an explicit import name keeps things readable:
 
 ```go
@@ -52,6 +53,7 @@ import (
 | [`cose`](./cose) | Just enough of COSE (RFC 9052): `COSE_Encrypt` (tag 96) / `COSE_Encrypt0` (tag 16) with a detached payload, and the `Enc_structure` AAD. |
 | [`ecdhkw`](./ecdhkw) | ECDH-ES+A256KW key wrap over X25519 (COSE algorithm −31). |
 | [`aeskw`](./aeskw) | RFC 3394 AES Key Wrap / A256KW (COSE algorithm −5). |
+| [`hpkekw`](./hpkekw) | HPKE key encryption (COSE-HPKE Key Encryption mode) with MLKEM1024-P384, HKDF-SHA384 and AES-256-GCM (FEE private-use COSE algorithm −65794). |
 | [`vectors`](./vectors) | Cross-implementation test vectors pinning the wire format against the TypeScript reference. |
 
 Most applications only need the root `fee` package.
@@ -152,11 +154,48 @@ func decryptWithKEK(blob, kek []byte) ([]byte, error) {
 }
 ```
 
+### A post-quantum recipient
+
+`NewHPKERecipient` wraps the CEK with HPKE (RFC 9180) to an MLKEM1024-P384
+public key: ML-KEM-1024 combined with ECDH over P-384, so the wrap holds while
+either one does. It adds about 1.7 KB to the envelope. Every recipient wraps
+the same CEK, so an envelope is only as strong as its weakest recipient: to
+protect an object from a future quantum attacker, give it no X25519 recipient.
+
+```go
+func encryptPQ(data, pubBytes, kid []byte) (io.ReadCloser, error) {
+    // pubBytes is the 1665-byte HPKE public key: the ML-KEM-1024
+    // encapsulation key followed by the uncompressed P-384 point.
+    pub, err := hpke.MLKEM1024P384().NewPublicKey(pubBytes)
+    if err != nil {
+        return nil, err
+    }
+    r, _, err := fee.Encrypt(bytes.NewReader(data), []fee.Recipient{fee.NewHPKERecipient(kid, pub)})
+    return r, err
+}
+
+func decryptPQ(blob, kid, mlkemSeed, p384Scalar []byte) (io.Reader, error) {
+    dk, err := mlkem.NewDecapsulationKey1024(mlkemSeed)
+    if err != nil {
+        return nil, err
+    }
+    ec, err := ecdh.P384().NewPrivateKey(p384Scalar)
+    if err != nil {
+        return nil, err
+    }
+    priv, err := hpke.NewHybridPrivateKey(dk, ec)
+    if err != nil {
+        return nil, err
+    }
+    return fee.Decrypt(bytes.NewReader(blob), fee.NewHPKEUnwrapper(kid, priv))
+}
+```
+
 ### Recipients without a kid
 
 A kid is optional. Pass `nil` and the recipient is written without one; a
 decryptor then finds it by trying its keys, since a wrong key fails the
-key-wrap integrity check. An unwrapper built with a `nil` kid is likewise tried
+key-wrap integrity check (or, for HPKE, the AEAD open). An unwrapper built with a `nil` kid is likewise tried
 against every recipient of its algorithm. To try several keys in one decrypt,
 combine them with `MultiUnwrapper`:
 
@@ -510,6 +549,7 @@ protected   = { 1: -65793, 16: "application/vnd.filecoin-encryption+cose",
 unprotected = { }
 recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
             | [ { 1: -31 },   { ? 4: kid, -1: ephemeralKey }, wrappedKey ]  # ECDH-ES+A256KW
+            | [ { 1: -65794, ? 4: kid }, { -4: enc(1665B) }, wrappedKey(48B) ]  # HPKE
 ```
 
 - **Body cipher** — chunked AES-256-GCM-STREAM (private-use COSE algorithm
@@ -539,8 +579,15 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
 - **Application metadata** (label −65792) — accepted and ignored; this package
   does not write it.
 - **A256KW recipients** (alg −5) — the protected header is empty (`h''`) and
-  `alg` is unprotected, as RFC 9053 §6.2.1 requires. For both recipient
-  algorithms the wrapped CEK is exactly 40 bytes.
+  `alg` is unprotected, as RFC 9053 §6.2.1 requires. For A256KW and
+  ECDH-ES+A256KW the wrapped CEK is exactly 40 bytes.
+- **HPKE recipients** (alg −65794, FEE private use) — COSE-HPKE Key
+  Encryption mode (draft-ietf-cose-hpke-27 §3.3), base mode, with KEM
+  MLKEM1024-P384 (0x0051), KDF HKDF-SHA384 and AEAD AES-256-GCM. `alg` and
+  `kid` are protected; the 1665-byte encapsulated key is unprotected at −4; the
+  wrapped CEK is 48 bytes; psk_id (−5) must be absent. The HPKE info is the
+  deterministic CBOR of `["HPKE Recipient", -65793, recipientProtected, h'']`,
+  with the recipient's protected bytes as received, and the aad is empty.
 - **Envelope processing** — every CBOR item, including the serialized protected
   headers, must use definite lengths and shortest-form arguments, and may
   contain no floats, no tags besides the envelope's own, and no simple values
@@ -577,7 +624,7 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
 - **Recipient matching.** A key is tried only against recipients of its own
   algorithm whose kid, in either header bucket, byte-for-byte equals its own,
   or where the key or the recipient has no kid. A wrong key fails the AES key
-  wrap integrity check, so trying one is safe, and one decrypt tries at most
+  wrap integrity check or, for HPKE, the AEAD open, so trying one is safe, and one decrypt tries at most
   `MaxUnwrapAttempts` keys. The recipient array is not authenticated by the
   body, so anyone can add recipients; this bounds the work they can cause.
 - **Parser limits.** The envelope is parsed before anything is authenticated,
@@ -604,7 +651,12 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
   [RFC 9596](https://www.rfc-editor.org/rfc/rfc9596) COSE `typ` header,
   [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) CBOR,
   [RFC 3394](https://www.rfc-editor.org/rfc/rfc3394) AES Key Wrap,
-  [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) HKDF
+  [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) HKDF,
+  [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180) HPKE
+- [draft-ietf-cose-hpke](https://datatracker.ietf.org/doc/draft-ietf-cose-hpke/)
+  COSE-HPKE, and
+  [draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/)
+  the MLKEM1024-P384 KEM
 - [Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance](https://eprint.iacr.org/2015/189)
   — the STREAM construction
 

@@ -3,6 +3,8 @@ package vectors
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hpke"
+	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +17,7 @@ import (
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/filecoin-project/go-fee/cose"
 	"github.com/filecoin-project/go-fee/ecdhkw"
+	"github.com/filecoin-project/go-fee/hpkekw"
 )
 
 // FEE wire constants, per FRC-0120. The FEE-specific labels live here (the
@@ -34,6 +37,12 @@ const (
 	// private-use label.
 	labelChunkSize       = int64(-1)
 	labelPlaintextLength = int64(-65789)
+
+	// algHPKE is the private-use COSE algorithm id for the HPKE
+	// (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) Key Encryption recipient,
+	// and labelHPKEEnc the unprotected label of its encapsulated key.
+	algHPKE      = int64(-65794)
+	labelHPKEEnc = int64(-4)
 
 	// vectorChunkSize is the plaintext chunk size used by the Go-produced
 	// fixtures. aesstream requires >= 4 KiB (MinChunkSize); the reference
@@ -76,6 +85,42 @@ func testTenantKey() (*ecdh.PrivateKey, error) {
 }
 
 const a256kwKid = "region-key-1"
+
+// testHPKEKey returns the fixed MLKEM1024-P384 recipient key, in the
+// component form a key custodian stores: the 64-byte ML-KEM-1024 seed (d || z,
+// FIPS 203) and the 48-byte P-384 scalar. It is the pinned tenant wrap-key
+// vector other implementations test against: seed bytes 0x00..0x3f and scalar
+// 7. Its public key hashes (SHA-256) to hpkeTestPubSHA256 and its kid is
+// hpkeKid.
+func testHPKEKey() (priv hpke.PrivateKey, seed, scalar []byte, err error) {
+	seed = make([]byte, mlkem.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	scalar = make([]byte, 48)
+	scalar[47] = 7
+	priv, err = hpkeKeyFromComponents(seed, scalar)
+	return priv, seed, scalar, err
+}
+
+// hpkeKeyFromComponents rebuilds an MLKEM1024-P384 private key from its
+// ML-KEM-1024 seed and P-384 scalar.
+func hpkeKeyFromComponents(seed, scalar []byte) (hpke.PrivateKey, error) {
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		return nil, err
+	}
+	ec, err := ecdh.P384().NewPrivateKey(scalar)
+	if err != nil {
+		return nil, err
+	}
+	return hpke.NewHybridPrivateKey(dk, ec)
+}
+
+const (
+	hpkeKid           = "zQmeHyz2rJJc5PUS2kAwQPuucQcgKivQMBQgwAonfSh6Vqa"
+	hpkeTestPubSHA256 = "5c2f2f79a3bbef9fa3f7d8d3379d09e54dff56bb423994a01fc45314bdfc7fa4"
+)
 
 // --- envelope composition (inlined; mirrors what a fee.Encrypt would do) ---
 
@@ -167,6 +212,35 @@ func ecdhESRecipient(cek []byte) (*cose.Recipient, error) {
 				}),
 		},
 		Ciphertext: w.WrappedCEK,
+	}, nil
+}
+
+// hpkeRecipient wraps cek to the fixed MLKEM1024-P384 key in COSE-HPKE Key
+// Encryption mode and returns the COSE_Recipient entry: alg -65794 and the kid
+// protected, the encapsulated key unprotected at -4, the 48-byte wrapped CEK
+// as ciphertext.
+func hpkeRecipient(cek []byte) (*cose.Recipient, error) {
+	priv, _, _, err := testHPKEKey()
+	if err != nil {
+		return nil, err
+	}
+	protected := cose.Header{}.
+		Set(cose.HeaderLabelAlg, algHPKE).
+		Set(cose.HeaderLabelKID, []byte(hpkeKid))
+	protectedBytes, err := cose.Headers{Protected: protected}.ProtectedBytes()
+	if err != nil {
+		return nil, err
+	}
+	enc, ct, err := hpkekw.Wrap(priv.PublicKey(), cek, protectedBytes, algChunkedStream)
+	if err != nil {
+		return nil, err
+	}
+	return &cose.Recipient{
+		Headers: cose.Headers{
+			Protected:   protected,
+			Unprotected: cose.Header{}.Set(labelHPKEEnc, enc),
+		},
+		Ciphertext: ct,
 	}, nil
 }
 
@@ -269,10 +343,15 @@ func decryptFEE(blob, cek []byte) ([]byte, error) {
 
 type recipientMeta struct {
 	Algorithm           int64  `json:"algorithm"`
-	Kind                string `json:"kind"`              // "ecdh-es-a256kw" | "a256kw"
+	Kind                string `json:"kind"`              // "ecdh-es-a256kw" | "a256kw" | "hpke-mlkem1024p384"
 	KidHex              string `json:"kid_hex,omitempty"` // empty: the recipient has no kid
 	TenantX25519PrivHex string `json:"tenant_x25519_priv_hex,omitempty"`
 	A256KWKEKHex        string `json:"a256kw_kek_hex,omitempty"`
+	// The MLKEM1024-P384 recipient key in component form, and the SHA-256 of
+	// its 1665-byte public key.
+	MLKEM1024SeedHex string `json:"mlkem1024_seed_hex,omitempty"`
+	P384ScalarHex    string `json:"p384_scalar_hex,omitempty"`
+	HPKEPubSHA256Hex string `json:"hpke_public_key_sha256_hex,omitempty"`
 }
 
 // vectorMeta is the JSON sidecar committed next to each fixture. The TS driver

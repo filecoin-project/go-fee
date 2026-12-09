@@ -27,6 +27,7 @@ plaintext length at `-65789`, and one encoding per plaintext length (see
 | `exact-multiple-go` | Go seals → TS decrypts (plaintext is exactly 3 chunks) | tag 16 |
 | `kidless-recipient-go` | Go seals → TS decrypts, and unwraps an A256KW recipient that has no kid | tag 96 |
 | `kidless-recipient-ts` | TS seals → Go decrypts, and unwraps an A256KW recipient that has no kid | tag 96 |
+| `hpke-recipient-go` | Go seals an HPKE (MLKEM1024-P384) recipient and an A256KW recipient → TS skips the HPKE recipient and unwraps the A256KW one; Go unwraps both | tag 96 |
 
 Four framing cases are covered: a single chunk, a final partial chunk (the
 multi-chunk fixtures end mid-chunk), the empty file, and a full final chunk
@@ -67,6 +68,7 @@ protected   = { 1: -65793, 16: "application/vnd.filecoin-encryption+cose",
 unprotected = { }
 recipient   = [ h'',        { 1: -5, ? 4: kid }, wrappedKey ]             # A256KW
             | [ { 1: -31 }, { ? 4: kid, -1: ephemeralKey }, wrappedKey ]  # ECDH-ES+A256KW
+            | [ { 1: -65794, ? 4: kid }, { -4: enc }, wrappedKey ]       # HPKE
 ```
 
 - **Body cipher** — chunked AES-256-GCM-STREAM, alg `-65793`. Per-chunk nonce is
@@ -88,6 +90,15 @@ recipient   = [ h'',        { 1: -5, ? 4: kid }, wrappedKey ]             # A256
   ECDH key derivation, `TestHKDFPublishedVector` in
   [`ecdhkw/kdf_test.go`](../ecdhkw/kdf_test.go) pins it instead, against the
   COSE-WG example `ecdh-wrap-examples/p256-wrap-128-01`.
+- **HPKE recipients** — MLKEM1024-P384 / HKDF-SHA384 / AES-256-GCM in
+  COSE-HPKE Key Encryption mode, FEE private-use alg `-65794`. The TypeScript
+  reference has no HPKE and skips the recipient, as FRC-0120 allows for an
+  algorithm an implementation does not support. Go unwraps it in
+  `hpke-recipient-go` with the pinned key from `meta.json` (the ML-KEM-1024
+  seed `00..3f` and P-384 scalar `7`), which fixes the construction across Go
+  releases. [`hpkekw/hpkekw_test.go`](../hpkekw/hpkekw_test.go) pins the HPKE
+  info against the draft-ietf-cose-hpke-27 §5.2 example and the suite against
+  draft-ietf-hpke-pq-05 Appendix A.6.
 
 ## Regenerating
 
@@ -96,7 +107,8 @@ run deterministic decrypt/unwrap). To recreate them:
 
 ```bash
 # Go-produced fixtures (single-chunk-go, multi-chunk-go, empty-file-go,
-# exact-multiple-go, multi-recipient-go, kidless-recipient-go):
+# exact-multiple-go, multi-recipient-go, kidless-recipient-go,
+# hpke-recipient-go):
 FEE_VECTORS_REGEN=1 go test ./vectors -run TestGenerate -v
 
 # Missing TS-produced fixtures (multi-chunk-ts, empty-file-ts,
@@ -122,6 +134,7 @@ committed files are the fixed reference.
 
 ## Test key material
 
-All keys (CEKs, the X25519 tenant key, the A256KW KEK, base nonces) are
-**non-secret**, derived deterministically from fixed labels, and recorded in
-each `meta.json`. They exist only to pin these vectors — never reuse them.
+All keys (CEKs, the X25519 tenant key, the HPKE key, the A256KW KEK, base
+nonces) are **non-secret** and recorded in each `meta.json`. All but the HPKE
+key are derived from fixed labels; the HPKE key is the fixed component-form
+vector above. They exist only to pin these vectors — never reuse them.

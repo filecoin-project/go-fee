@@ -25,8 +25,9 @@ var ErrSizeMismatch = errors.New("fee: blob size disagrees with the envelope's d
 var errNilBlob = errors.New("fee: nil blob reader")
 
 // headerProbeSize is the first prefix length the envelope-header probe reads.
-// A FEE envelope with a handful of recipients is a few hundred bytes, so one
-// read of this size decodes essentially every real blob. The probe grows no
+// A FEE envelope with a handful of classical recipients is a few hundred
+// bytes, and one with two HPKE recipients (about 1.7 KB each) still fits, so
+// one read of this size decodes essentially every real blob. The probe grows no
 // further than MaxEnvelopeSize.
 const headerProbeSize = 4096
 

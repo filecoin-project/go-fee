@@ -3,16 +3,19 @@ package vectors
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"os"
 	"testing"
+	"testing/cryptotest"
 
 	"github.com/filecoin-project/go-fee"
 	"github.com/filecoin-project/go-fee/aeskw"
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/filecoin-project/go-fee/cose"
 	"github.com/filecoin-project/go-fee/ecdhkw"
+	"github.com/filecoin-project/go-fee/hpkekw"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +32,11 @@ import (
 //	kidless-recipient-go Go seals an envelope whose A256KW recipient has no
 //	                   kid; the TS reference unwraps it by trying its key.
 //	kidless-recipient-ts the TS reference seals the same; fee.Decrypt unwraps it.
+//	hpke-recipient-go  Go seals an envelope with an HPKE (MLKEM1024-P384) and an
+//	                   A256KW recipient; the TS reference, which has no HPKE,
+//	                   skips the first and unwraps the second. Go unwraps the
+//	                   HPKE recipient with the pinned key, which fixes the
+//	                   MLKEM1024-P384 construction across Go releases.
 //
 // The empty file is its own framing case in both directions: it encodes as one
 // empty final chunk, so the whole body is a bare 16-byte tag.
@@ -40,6 +48,7 @@ var coreVectors = map[string]string{
 	"empty-file-ts":        "ts",
 	"kidless-recipient-go": "go",
 	"kidless-recipient-ts": "ts",
+	"hpke-recipient-go":    "go",
 }
 
 // TestVectors verifies that this Go implementation decrypts every committed
@@ -140,11 +149,17 @@ func verifyRecipients(t *testing.T, f fixture, cek []byte) {
 		require.NotNilf(t, r, "envelope missing recipient alg %d", rm.Algorithm)
 
 		// The kid binds the descriptor to its key; a recipient without one
-		// carries no kid label at all.
-		kid, ok := r.Headers.Unprotected.Bytes(cose.HeaderLabelKID)
+		// carries no kid label at all. HPKE protects its kid, since the
+		// protected header feeds its key schedule; the others leave it
+		// unprotected.
+		kidBucket, otherBucket := r.Headers.Unprotected, r.Headers.Protected
+		if rm.Kind == "hpke-mlkem1024p384" {
+			kidBucket, otherBucket = otherBucket, kidBucket
+		}
+		kid, ok := kidBucket.Bytes(cose.HeaderLabelKID)
 		require.Equal(t, rm.KidHex != "", ok, "recipient kid present")
 		require.Equal(t, rm.KidHex, hex.EncodeToString(kid), "recipient kid")
-		require.False(t, r.Headers.Protected.Has(cose.HeaderLabelKID), "no protected kid")
+		require.False(t, otherBucket.Has(cose.HeaderLabelKID), "kid in the other bucket")
 
 		switch rm.Kind {
 		case "ecdh-es-a256kw":
@@ -180,6 +195,33 @@ func verifyRecipients(t *testing.T, f fixture, cek []byte) {
 			// trying the key; a key without a kid is tried either way.
 			for _, kid := range [][]byte{kid, nil} {
 				pr, err := fee.Decrypt(bytes.NewReader(f.blob), fee.NewA256KWUnwrapper(kid, kek))
+				require.NoError(t, err, "fee.Decrypt, unwrapper kid %x", kid)
+				got, err := io.ReadAll(pr)
+				require.NoError(t, err, "fee.Decrypt, unwrapper kid %x", kid)
+				require.Equal(t, f.plaintext, got, "fee.Decrypt plaintext, unwrapper kid %x", kid)
+			}
+
+		case "hpke-mlkem1024p384":
+			require.Equal(t, algHPKE, rm.Algorithm)
+			seed, err := hex.DecodeString(rm.MLKEM1024SeedHex)
+			require.NoError(t, err)
+			scalar, err := hex.DecodeString(rm.P384ScalarHex)
+			require.NoError(t, err)
+			priv, err := hpkeKeyFromComponents(seed, scalar)
+			require.NoError(t, err)
+			pubSum := sha256.Sum256(priv.PublicKey().Bytes())
+			require.Equal(t, rm.HPKEPubSHA256Hex, hex.EncodeToString(pubSum[:]), "public key")
+
+			enc, ok := r.Headers.Unprotected.Bytes(labelHPKEEnc)
+			require.True(t, ok, "encapsulated key present")
+			protected, err := r.Headers.ProtectedBytes()
+			require.NoError(t, err, "recipient protected header")
+			unwrapped, err := hpkekw.Unwrap(priv, enc, r.Ciphertext, protected, algChunkedStream)
+			require.NoError(t, err, "HPKE unwrap")
+			require.Equal(t, cek, unwrapped, "unwrapped CEK matches shared CEK")
+
+			for _, kid := range [][]byte{kid, nil} {
+				pr, err := fee.Decrypt(bytes.NewReader(f.blob), fee.NewHPKEUnwrapper(kid, priv))
 				require.NoError(t, err, "fee.Decrypt, unwrapper kid %x", kid)
 				got, err := io.ReadAll(pr)
 				require.NoError(t, err, "fee.Decrypt, unwrapper kid %x", kid)
@@ -273,6 +315,59 @@ func TestGenerate(t *testing.T) {
 	genGoKidlessRecipient(t, "kidless-recipient-go",
 		"A256KW recipient without a kid, encrypted in Go; filecoin-encryption-envelope unwraps it by trying its key.",
 		[]byte("FEE cross-impl vector: an A256KW recipient with no kid.\n"))
+
+	// An HPKE recipient beside an A256KW one (tag 96). HPKE encapsulation is
+	// randomised, so a fixed seed keeps the regenerated blob identical.
+	t.Run("hpke-recipient-go", func(t *testing.T) {
+		cryptotest.SetGlobalRandom(t, 0x0051)
+		genGoHPKERecipient(t, "hpke-recipient-go",
+			"HPKE (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) recipient with the pinned key, then an A256KW recipient, encrypted in Go; filecoin-encryption-envelope skips the HPKE recipient and unwraps the A256KW one.",
+			[]byte("FEE cross-impl vector: a hybrid post-quantum HPKE recipient beside an A256KW one.\n"))
+	})
+}
+
+func genGoHPKERecipient(t *testing.T, name, desc string, plaintext []byte) {
+	t.Helper()
+	cek, baseNonce := testCEK(name), testBaseNonce()
+	hpkeR, err := hpkeRecipient(cek)
+	require.NoError(t, err)
+	a256R, err := a256kwRecipient(cek, a256kwKid)
+	require.NoError(t, err)
+
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{hpkeR, a256R})
+	require.NoError(t, err)
+
+	priv, seed, scalar, err := testHPKEKey()
+	require.NoError(t, err)
+	pubSum := sha256.Sum256(priv.PublicKey().Bytes())
+	require.Equal(t, hpkeTestPubSHA256, hexEncode(pubSum[:]), "pinned public key")
+
+	m := vectorMeta{
+		Name: name, Producer: "go", Description: desc,
+		Tag: cose.TagCOSEEncrypt, Algorithm: algChunkedStream, Typ: feeTyp,
+		ChunkSize: vectorChunkSize, ChunkCount: chunkCount,
+		CEKHex: hexEncode(cek), BaseNonceHex: hexEncode(baseNonce),
+		Recipients: []recipientMeta{
+			{
+				Algorithm: algHPKE, Kind: "hpke-mlkem1024p384",
+				KidHex:           hexEncode([]byte(hpkeKid)),
+				MLKEM1024SeedHex: hexEncode(seed),
+				P384ScalarHex:    hexEncode(scalar),
+				HPKEPubSHA256Hex: hexEncode(pubSum[:]),
+			},
+			{
+				Algorithm: cose.AlgA256KW, Kind: "a256kw",
+				KidHex:       hexEncode([]byte(a256kwKid)),
+				A256KWKEKHex: hexEncode(testA256KWKEK()),
+			},
+		},
+	}
+	require.NoError(t, writeFixture(name, m, blob, plaintext))
+
+	got, err := decryptFEE(blob, cek)
+	require.NoError(t, err)
+	require.Equal(t, plaintext, got)
+	t.Logf("wrote %s (%d bytes, HPKE + A256KW recipients)", name, len(blob))
 }
 
 func genGoBody(t *testing.T, name, desc string, plaintext []byte) {
