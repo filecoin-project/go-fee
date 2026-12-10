@@ -38,8 +38,8 @@ const (
 	labelChunkSize       = int64(-1)
 	labelPlaintextLength = int64(-65789)
 
-	// algHPKE is the private-use COSE algorithm id for the HPKE
-	// (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) Key Encryption recipient,
+	// algHPKE is the private-use COSE algorithm id for the HPKE-10-KE
+	// (MLKEM1024-P384, SHAKE256, AES-256-GCM) Key Encryption recipient,
 	// and labelHPKEEnc the unprotected label of its encapsulated key.
 	algHPKE      = int64(-65794)
 	labelHPKEEnc = int64(-4)

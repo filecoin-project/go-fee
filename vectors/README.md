@@ -90,15 +90,20 @@ recipient   = [ h'',        { 1: -5, ? 4: kid }, wrappedKey ]             # A256
   ECDH key derivation, `TestHKDFPublishedVector` in
   [`ecdhkw/kdf_test.go`](../ecdhkw/kdf_test.go) pins it instead, against the
   COSE-WG example `ecdh-wrap-examples/p256-wrap-128-01`.
-- **HPKE recipients** — MLKEM1024-P384 / HKDF-SHA384 / AES-256-GCM in
-  COSE-HPKE Key Encryption mode, FEE private-use alg `-65794`. The TypeScript
+- **HPKE recipients** — MLKEM1024-P384 / SHAKE256 / AES-256-GCM (HPKE-10-KE
+  of draft-ietf-cose-hpke-pq-pqt-01) in COSE-HPKE Key Encryption mode,
+  private-use alg `-65794` until IANA assigns HPKE-10-KE a value. The TypeScript
   reference has no HPKE and skips the recipient, as FRC-0120 allows for an
   algorithm an implementation does not support. Go unwraps it in
   `hpke-recipient-go` with the pinned key from `meta.json` (the ML-KEM-1024
   seed `00..3f` and P-384 scalar `7`), which fixes the construction across Go
   releases. [`hpkekw/hpkekw_test.go`](../hpkekw/hpkekw_test.go) pins the HPKE
-  info against the draft-ietf-cose-hpke-27 §5.2 example and the suite against
-  draft-ietf-hpke-pq-05 Appendix A.6.
+  info against the draft-ietf-cose-hpke-27 §5.2 example, and the suite and
+  info against the HPKE-10-KE example in
+  [draft-ietf-cose-hpke-pq-pqt-01 Appendix A.6](https://datatracker.ietf.org/doc/html/draft-ietf-cose-hpke-pq-pqt-01#appendix-A.6)
+  (copied, with its source, to `hpkekw/testdata/cose-hpke-pq-pqt-01-a6.json`).
+  That example's content layer does not decrypt under the RFC 9052
+  `Enc_structure`, so the test checks its recipient layer only.
 
 ## Regenerating
 

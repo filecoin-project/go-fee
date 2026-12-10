@@ -53,7 +53,7 @@ import (
 | [`cose`](./cose) | Just enough of COSE (RFC 9052): `COSE_Encrypt` (tag 96) / `COSE_Encrypt0` (tag 16) with a detached payload, and the `Enc_structure` AAD. |
 | [`ecdhkw`](./ecdhkw) | ECDH-ES+A256KW key wrap over X25519 (COSE algorithm −31). |
 | [`aeskw`](./aeskw) | RFC 3394 AES Key Wrap / A256KW (COSE algorithm −5). |
-| [`hpkekw`](./hpkekw) | HPKE key encryption (COSE-HPKE Key Encryption mode) with MLKEM1024-P384, HKDF-SHA384 and AES-256-GCM (FEE private-use COSE algorithm −65794). |
+| [`hpkekw`](./hpkekw) | HPKE key encryption (COSE-HPKE Key Encryption mode) with MLKEM1024-P384, SHAKE256 and AES-256-GCM, the HPKE-10-KE suite (private-use COSE algorithm −65794 until IANA assigns one). |
 | [`vectors`](./vectors) | Cross-implementation test vectors pinning the wire format against the TypeScript reference. |
 
 Most applications only need the root `fee` package.
@@ -581,11 +581,15 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
 - **A256KW recipients** (alg −5) — the protected header is empty (`h''`) and
   `alg` is unprotected, as RFC 9053 §6.2.1 requires. For A256KW and
   ECDH-ES+A256KW the wrapped CEK is exactly 40 bytes.
-- **HPKE recipients** (alg −65794, FEE private use) — COSE-HPKE Key
+- **HPKE recipients** (alg −65794, private use) — COSE-HPKE Key
   Encryption mode (draft-ietf-cose-hpke-27 §3.3), base mode, with KEM
-  MLKEM1024-P384 (0x0051), KDF HKDF-SHA384 and AEAD AES-256-GCM. `alg` and
+  MLKEM1024-P384 (0x0051), KDF SHAKE256 (0x0011) and AEAD AES-256-GCM. This is
+  the HPKE-10-KE suite of draft-ietf-cose-hpke-pq-pqt-01, whose algorithm value
+  is still TBD (the draft assumes 59); FEE writes −65794 until IANA assigns
+  one. The suite allows PSK mode as well; FEE allows base mode only. `alg` and
   `kid` are protected; the 1665-byte encapsulated key is unprotected at −4; the
-  wrapped CEK is 48 bytes; psk_id (−5) must be absent. The HPKE info is the
+  wrapped CEK is 48 bytes; psk_id (−5) must be absent. The labels −4 and −5 are
+  the values draft-ietf-cose-hpke-27 assumes, pending IANA assignment. The HPKE info is the
   deterministic CBOR of `["HPKE Recipient", -65793, recipientProtected, h'']`,
   with the recipient's protected bytes as received, and the aad is empty.
 - **Envelope processing** — every CBOR item, including the serialized protected
@@ -654,9 +658,11 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
   [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) HKDF,
   [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180) HPKE
 - [draft-ietf-cose-hpke](https://datatracker.ietf.org/doc/draft-ietf-cose-hpke/)
-  COSE-HPKE, and
+  COSE-HPKE,
   [draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/)
-  the MLKEM1024-P384 KEM
+  the MLKEM1024-P384 KEM and the SHAKE256 KDF, and
+  [draft-ietf-cose-hpke-pq-pqt](https://datatracker.ietf.org/doc/draft-ietf-cose-hpke-pq-pqt/)
+  the HPKE-10-KE suite
 - [Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance](https://eprint.iacr.org/2015/189)
   — the STREAM construction
 

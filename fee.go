@@ -40,7 +40,8 @@
 //   - A256KW under a symmetric KEK: [NewA256KWRecipient] / [NewA256KWUnwrapper].
 //   - HPKE to an MLKEM1024-P384 public key, a hybrid of ML-KEM-1024 and P-384
 //     that resists a quantum attacker: [NewHPKERecipient] / [NewHPKEUnwrapper].
-//     It uses the FEE private-use algorithm -65794.
+//     The suite is HPKE-10-KE (draft-ietf-cose-hpke-pq-pqt), written with
+//     the private-use algorithm -65794 until IANA assigns HPKE-10-KE a value.
 //
 // Every recipient of an envelope wraps the same CEK, so the envelope is only
 // as strong as its weakest recipient: an X25519 recipient next to an HPKE one

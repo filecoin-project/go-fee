@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/cryptotest"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,36 +153,68 @@ func TestCOSEHPKEDraft27Example(t *testing.T) {
 	require.Equal(t, "This is the content.\n", string(plaintext))
 }
 
-// TestHPKEPQVectorA6 opens the draft-ietf-hpke-pq-05 Appendix A.6 vector,
-// whose suite (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) is the one FEE
-// fixes, with feeSuite. It pins that the FEE suite is the published one.
-func TestHPKEPQVectorA6(t *testing.T) {
-	raw, err := os.ReadFile("testdata/hpke-pq-a6.json")
+// TestCOSEHPKEPQVectorA6 opens the recipient of the draft-ietf-cose-hpke-pq-pqt-01
+// Appendix A.6 example, HPKE-10-KE (MLKEM1024-P384, SHAKE256, AES-256-GCM),
+// with Unwrap. It pins that FEE's suite is HPKE-10-KE and that FEE builds the
+// same Recipient_structure as the draft. The example carries the draft's
+// assumed alg value 59 in its protected header, which Unwrap binds without
+// interpreting. Only the recipient layer is checked: the example's content
+// layer does not decrypt under the RFC 9052 Enc_structure.
+func TestCOSEHPKEPQVectorA6(t *testing.T) {
+	raw, err := os.ReadFile("testdata/cose-hpke-pq-pqt-01-a6.json")
 	require.NoError(t, err)
 	var v struct {
-		KEMID  uint16 `json:"kem_id"`
-		KDFID  uint16 `json:"kdf_id"`
-		AEADID uint16 `json:"aead_id"`
-		SkRm   string `json:"skRm"`
-		PkRm   string `json:"pkRm"`
-		Info   string `json:"info"`
-		Enc    string `json:"enc"`
-		AAD    string `json:"aad"`
-		CT     string `json:"ct"`
-		PT     string `json:"pt"`
+		KEMID       uint16 `json:"kem_id"`
+		KDFID       uint16 `json:"kdf_id"`
+		AEADID      uint16 `json:"aead_id"`
+		COSEKey     string `json:"cose_key"`
+		COSEEncrypt string `json:"cose_encrypt"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &v))
 	require.Equal(t, KEMID, v.KEMID)
-	require.Equal(t, feeSuite.kdf.ID(), v.KDFID)
-	require.Equal(t, feeSuite.aead.ID(), v.AEADID)
+	require.Equal(t, v.KDFID, feeSuite.kdf.ID(), "KDF")
+	require.Equal(t, v.AEADID, feeSuite.aead.ID(), "AEAD")
 
-	priv, err := hpke.MLKEM1024P384().NewPrivateKey(mustHex(t, v.SkRm))
+	// COSE_Key: {1: 7, 2: kid, 3: 59, -1: pub, -2: priv (the 32-byte seed)}.
+	var key struct {
+		Alg  int64  `cbor:"3,keyasint"`
+		Pub  []byte `cbor:"-1,keyasint"`
+		Priv []byte `cbor:"-2,keyasint"`
+	}
+	require.NoError(t, cbor.Unmarshal(mustHex(t, v.COSEKey), &key))
+	require.Equal(t, int64(59), key.Alg, "HPKE-10-KE, assumed value")
+	priv, err := hpke.MLKEM1024P384().NewPrivateKey(key.Priv)
 	require.NoError(t, err)
-	require.Equal(t, v.PkRm, hex.EncodeToString(priv.PublicKey().Bytes()))
+	require.Equal(t, key.Pub, priv.PublicKey().Bytes(), "public key")
 
-	r, err := hpke.NewRecipient(mustHex(t, v.Enc), priv, feeSuite.kdf, feeSuite.aead, mustHex(t, v.Info))
+	// COSE_Encrypt: 96([protected, unprotected, ciphertext, [recipient]]).
+	var tag cbor.RawTag
+	require.NoError(t, cbor.Unmarshal(mustHex(t, v.COSEEncrypt), &tag))
+	require.Equal(t, uint64(96), tag.Number)
+	var msg struct {
+		_           struct{} `cbor:",toarray"`
+		Protected   []byte
+		Unprotected cbor.RawMessage
+		Ciphertext  []byte
+		Recipients  []struct {
+			_           struct{} `cbor:",toarray"`
+			Protected   []byte
+			Unprotected struct {
+				Enc []byte `cbor:"-4,keyasint"`
+			}
+			Ciphertext []byte
+		}
+	}
+	require.NoError(t, cbor.Unmarshal(tag.Content, &msg))
+	var content struct {
+		Alg int64 `cbor:"1,keyasint"`
+	}
+	require.NoError(t, cbor.Unmarshal(msg.Protected, &content))
+	require.Equal(t, int64(3), content.Alg, "content alg A256GCM, the next layer")
+	require.Len(t, msg.Recipients, 1)
+	r := msg.Recipients[0]
+
+	cek, err := Unwrap(priv, r.Unprotected.Enc, r.Ciphertext, r.Protected, content.Alg)
 	require.NoError(t, err)
-	pt, err := r.Open(mustHex(t, v.AAD), mustHex(t, v.CT))
-	require.NoError(t, err)
-	require.Equal(t, v.PT, hex.EncodeToString(pt))
+	require.Len(t, cek, 32)
 }

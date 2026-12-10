@@ -1,13 +1,14 @@
 // Package hpkekw wraps a content-encryption key (CEK) to a recipient's HPKE
 // (RFC 9180) public key, following the Key Encryption mode of COSE-HPKE
 // (draft-ietf-cose-hpke-27 §3.3). FEE uses it for a hybrid post-quantum
-// recipient with one fixed suite:
+// recipient with one fixed suite, HPKE-10-KE of draft-ietf-cose-hpke-pq-pqt-01:
 //
 //   - KEM MLKEM1024-P384 (0x0051, draft-ietf-hpke-pq): ML-KEM-1024 combined
 //     with ECDH over P-384, so the wrap holds as long as either half does.
-//   - KDF HKDF-SHA384 (0x0002).
+//   - KDF SHAKE256 (0x0011, draft-ietf-hpke-pq), a one-stage KDF.
 //   - AEAD AES-256-GCM (0x0002).
-//   - Base mode (no PSK, no sender authentication).
+//   - Base mode (no PSK, no sender authentication). The suite allows PSK mode
+//     too; base mode only is FEE's choice.
 //
 // The HPKE info is the COSE-HPKE Recipient_structure, in RFC 8949 core
 // deterministic CBOR:
@@ -73,8 +74,9 @@ type suite struct {
 	aead hpke.AEAD
 }
 
-// feeSuite is the suite FEE fixes for MLKEM1024-P384 recipients.
-var feeSuite = suite{kdf: hpke.HKDFSHA384(), aead: hpke.AES256GCM()}
+// feeSuite is the suite FEE fixes for MLKEM1024-P384 recipients: with the
+// KEM, it is HPKE-10-KE (draft-ietf-cose-hpke-pq-pqt-01 §3.3).
+var feeSuite = suite{kdf: hpke.SHAKE256(), aead: hpke.AES256GCM()}
 
 // encMode is RFC 8949 core deterministic encoding, the encoding COSE-HPKE
 // requires for the Recipient_structure.

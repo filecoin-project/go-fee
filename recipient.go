@@ -12,16 +12,19 @@ import (
 	"github.com/filecoin-project/go-fee/hpkekw"
 )
 
-// algHPKEMLKEM1024P384 is the FEE private-use COSE algorithm id for an HPKE
-// Key Encryption recipient (draft-ietf-cose-hpke-27 §3.3) with the fixed
-// suite MLKEM1024-P384 / HKDF-SHA384 / AES-256-GCM, base mode (see
-// fee/hpkekw). No COSE identifier is registered for a hybrid post-quantum
-// HPKE suite, so this one is proposed for FRC-0120, next to the body
-// algorithm.
+// algHPKEMLKEM1024P384 is the COSE algorithm id of an HPKE Key Encryption
+// recipient (draft-ietf-cose-hpke-27 §3.3) with the suite MLKEM1024-P384 /
+// SHAKE256 / AES-256-GCM, used in base mode (see fee/hpkekw). That suite is
+// HPKE-10-KE of draft-ietf-cose-hpke-pq-pqt-01 §3.3, whose identifier is
+// still TBD: the draft assumes 59, pending IANA assignment. Until IANA
+// assigns one, FEE uses this private-use value. Decrypt accepts only this
+// value for now; once IANA assigns HPKE-10-KE, FEE writes the registered
+// value and accepts both on decrypt.
 const algHPKEMLKEM1024P384 int64 = -65794
 
-// HPKE recipient header labels. Both are scoped to algHPKEMLKEM1024P384, and
-// both match draft-ietf-cose-hpke-27 (whose values are assumed, pending IANA).
+// HPKE recipient header labels, ek and psk_id of draft-ietf-cose-hpke-27
+// §7.3, both scoped to algHPKEMLKEM1024P384. Neither is registered yet: the
+// draft assumes -4 and -5, pending IANA assignment, and FEE uses those values.
 const (
 	// labelHPKEEnc holds the HPKE encapsulated key, a byte string in the
 	// unprotected header.
@@ -189,10 +192,11 @@ type hpkeRecipient struct {
 }
 
 // NewHPKERecipient returns a [Recipient] that wraps the CEK to pub with HPKE
-// in COSE-HPKE Key Encryption mode: KEM MLKEM1024-P384, KDF HKDF-SHA384, AEAD
-// AES-256-GCM. pub must be an MLKEM1024-P384 key (KEM id 0x0051), as built by
-// hpke.MLKEM1024P384().NewPublicKey from its 1665-byte encoding. The wrap holds
-// as long as either ML-KEM-1024 or ECDH over P-384 is unbroken.
+// in COSE-HPKE Key Encryption mode, suite HPKE-10-KE: KEM MLKEM1024-P384, KDF
+// SHAKE256, AEAD AES-256-GCM. pub must be an MLKEM1024-P384 key (KEM id
+// 0x0051), as built by hpke.MLKEM1024P384().NewPublicKey from its 1665-byte
+// encoding. The wrap holds as long as either ML-KEM-1024 or ECDH over P-384 is
+// unbroken.
 //
 // Unlike the other recipients, kid goes in the protected header, which the
 // HPKE key schedule binds, so a recipient cannot be relabelled to another key.

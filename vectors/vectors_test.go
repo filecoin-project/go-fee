@@ -321,7 +321,7 @@ func TestGenerate(t *testing.T) {
 	t.Run("hpke-recipient-go", func(t *testing.T) {
 		cryptotest.SetGlobalRandom(t, 0x0051)
 		genGoHPKERecipient(t, "hpke-recipient-go",
-			"HPKE (MLKEM1024-P384, HKDF-SHA384, AES-256-GCM) recipient with the pinned key, then an A256KW recipient, encrypted in Go; filecoin-encryption-envelope skips the HPKE recipient and unwraps the A256KW one.",
+			"HPKE-10-KE (MLKEM1024-P384, SHAKE256, AES-256-GCM) recipient with the pinned key, then an A256KW recipient, encrypted in Go; filecoin-encryption-envelope skips the HPKE recipient and unwraps the A256KW one.",
 			[]byte("FEE cross-impl vector: a hybrid post-quantum HPKE recipient beside an A256KW one.\n"))
 	})
 }
