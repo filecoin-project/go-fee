@@ -3,6 +3,7 @@ package fee_test
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hpke"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -828,6 +829,18 @@ func TestEncryptInvalidRecipient(t *testing.T) {
 	t.Run("A256KW wrong KEK length", func(t *testing.T) {
 		_, _, err := fee.Encrypt(bytes.NewReader(patternBytes(10)),
 			[]fee.Recipient{fee.NewA256KWRecipient(a256kwKID, make([]byte, 16))})
+		require.Error(t, err)
+	})
+	t.Run("HPKE X25519 KEM key", func(t *testing.T) {
+		x25519, err := hpke.DHKEM(ecdh.X25519()).DeriveKeyPair(make([]byte, 32))
+		require.NoError(t, err)
+		_, _, err = fee.Encrypt(bytes.NewReader(patternBytes(10)),
+			[]fee.Recipient{fee.NewHPKERecipient(hpkeKID, x25519.PublicKey())})
+		require.Error(t, err)
+	})
+	t.Run("HPKE nil key", func(t *testing.T) {
+		_, _, err := fee.Encrypt(bytes.NewReader(patternBytes(10)),
+			[]fee.Recipient{fee.NewHPKERecipient(hpkeKID, nil)})
 		require.Error(t, err)
 	})
 }

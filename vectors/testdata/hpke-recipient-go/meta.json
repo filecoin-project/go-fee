@@ -1,0 +1,28 @@
+{
+  "name": "hpke-recipient-go",
+  "producer": "go",
+  "description": "HPKE-10-KE (MLKEM1024-P384, SHAKE256, AES-256-GCM) recipient with the pinned key, then an A256KW recipient, encrypted in Go; filecoin-encryption-envelope skips the HPKE recipient and unwraps the A256KW one.",
+  "tag": 96,
+  "algorithm": -65793,
+  "typ": "application/vnd.filecoin-encryption+cose",
+  "chunk_size": 4096,
+  "chunk_count": 1,
+  "cek_hex": "e6db626212203466eba317d81ab1eab973a2a51eaf6bfe0fdd7d1abfc452d49a",
+  "base_nonce_hex": "baf5c82a5faa4c",
+  "recipients": [
+    {
+      "algorithm": -65794,
+      "kind": "hpke-mlkem1024p384",
+      "kid_hex": "7a516d6548797a32724a4a6335505553326b417751507575635163674b6976514d42516777416f6e66536836567161",
+      "mlkem1024_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "p384_scalar_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007",
+      "hpke_public_key_sha256_hex": "5c2f2f79a3bbef9fa3f7d8d3379d09e54dff56bb423994a01fc45314bdfc7fa4"
+    },
+    {
+      "algorithm": -5,
+      "kind": "a256kw",
+      "kid_hex": "726567696f6e2d6b65792d31",
+      "a256kw_kek_hex": "6dce8af0793c3db3a251fbcf8a63a24a396da70a4c33f0684f50ef0d95fa1271"
+    }
+  ]
+}

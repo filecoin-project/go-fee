@@ -180,6 +180,8 @@ async function verifyFixture(meta: any, blob: Uint8Array, expected: Uint8Array):
   }
 
   for (const r of meta.recipients ?? []) {
+    // The reference has no ECDH-ES unwrap and no HPKE (hpke-mlkem1024p384), so
+    // only A256KW recipients are unwrapped here; Go checks the others.
     if (r.kind !== 'a256kw') continue
     // A key with the recipient's kid (if it has one), then a key with none,
     // which the reference tries against every A256KW recipient.

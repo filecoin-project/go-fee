@@ -14,6 +14,8 @@
 //     CEK to a recipient's X25519 public key.
 //   - fee/aeskw     — RFC 3394 AES Key Wrap (A256KW): it wraps the CEK directly
 //     under a symmetric key-encryption key (KEK).
+//   - fee/hpkekw    — HPKE key encryption with the hybrid post-quantum KEM
+//     MLKEM1024-P384: it encrypts the CEK to a recipient's HPKE public key.
 //
 // This package sequences them so callers do not have to. [Encrypt] generates a
 // fresh CEK, seals the plaintext with the STREAM body cipher, wraps the CEK to
@@ -29,13 +31,21 @@
 //
 // A CEK can be carried in the envelope as one or more COSE_Recipient entries
 // (a COSE_Encrypt, tag 96), each normally named by a caller-supplied key id
-// (kid — opaque to this package, e.g. a DID verification method ID). Two wrap
-// algorithms are available and may be mixed in one envelope; on decrypt the
-// caller never selects the algorithm, the recipient's COSE header does:
+// (kid — opaque to this package, e.g. a DID verification method ID). Three
+// wrap algorithms are available and may be mixed in one envelope; on decrypt
+// the caller never selects the algorithm, the recipient's COSE header does:
 //
 //   - ECDH-ES+A256KW to an X25519 public key: [NewECDHESRecipient] /
 //     [NewECDHESUnwrapper].
 //   - A256KW under a symmetric KEK: [NewA256KWRecipient] / [NewA256KWUnwrapper].
+//   - HPKE to an MLKEM1024-P384 public key, a hybrid of ML-KEM-1024 and P-384
+//     that resists a quantum attacker: [NewHPKERecipient] / [NewHPKEUnwrapper].
+//     The suite is HPKE-10-KE (draft-ietf-cose-hpke-pq-pqt), written with
+//     the private-use algorithm -65794 until IANA assigns HPKE-10-KE a value.
+//
+// Every recipient of an envelope wraps the same CEK, so the envelope is only
+// as strong as its weakest recipient: an X25519 recipient next to an HPKE one
+// leaves the CEK open to a quantum attacker.
 //
 // Alternatively the CEK can be managed out of band — generated or unwrapped by a
 // custody service and handed to this package directly. [EncryptWithCEK] seals
@@ -159,8 +169,9 @@ const maxSafeInteger = 1<<53 - 1
 // MaxEnvelopeSize is the largest encoded envelope, outer tag included, that
 // any decrypt path accepts: 1 MiB, the Synapse SDK's limit. Reading stops once
 // this much input has failed to complete an envelope, which fails with an
-// error matching cose.ErrTooLarge. It still admits thousands of recipients (a
-// recipient entry is a couple of hundred bytes).
+// error matching cose.ErrTooLarge. It still admits hundreds of recipients: an
+// A256KW or ECDH-ES+A256KW entry is about a hundred bytes and an HPKE entry
+// about 1.7 KB.
 const MaxEnvelopeSize = 1 << 20
 
 // envelopeDecodeOptions are the cose decode rules every FEE envelope is held
@@ -283,8 +294,9 @@ var (
 
 	// ErrNoMatchingRecipient means no recipient in the envelope could be
 	// unwrapped with the unwrapper's keys: none was a candidate for any key, or
-	// every candidate failed the key-wrap integrity check, in which case the
-	// error also wraps aeskw.ErrIntegrity.
+	// every candidate was wrapped to a different key. In the second case the
+	// error also wraps the last failure's cause: aeskw.ErrIntegrity for an
+	// A256KW or ECDH-ES+A256KW recipient, hpkekw.ErrOpen for an HPKE one.
 	ErrNoMatchingRecipient = errors.New("fee: no envelope recipient could be unwrapped with the unwrapper's keys")
 
 	// ErrUnwrapAttemptLimit means Decrypt or DecryptRange gave up after
@@ -647,7 +659,8 @@ func (e *encryptReader) Close() error { return e.body.Close() }
 // [MaxEnvelopeSize] fails with an error matching cose.ErrTooLarge after at most
 // that many bytes are read. If no recipient can be
 // unwrapped with unwrap's keys, it returns [ErrNoMatchingRecipient] (wrapping
-// aeskw.ErrIntegrity if a candidate was tried and failed), or
+// the last failure's cause if a candidate was tried and failed:
+// aeskw.ErrIntegrity for A256KW or ECDH-ES+A256KW, hpkekw.ErrOpen for HPKE), or
 // [ErrUnwrapAttemptLimit] after [MaxUnwrapAttempts] failures, and no plaintext
 // reader is produced.
 func Decrypt(src io.Reader, unwrap RecipientUnwrapper) (io.Reader, error) {

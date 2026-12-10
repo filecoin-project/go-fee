@@ -3,6 +3,7 @@ package fee
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hpke"
 	"errors"
 	"fmt"
 
@@ -10,13 +11,15 @@ import (
 	"github.com/filecoin-project/go-fee/aesstream"
 	"github.com/filecoin-project/go-fee/cose"
 	"github.com/filecoin-project/go-fee/ecdhkw"
+	"github.com/filecoin-project/go-fee/hpkekw"
 )
 
 // RecipientUnwrapper holds the keys [Decrypt] and [DecryptRange] may use to
 // recover a content-encryption key (CEK) from an envelope's recipients. Build
-// one per key with [NewECDHESUnwrapper] or [NewA256KWUnwrapper], and combine
-// several with [MultiUnwrapper]. (When the CEK is supplied out of band rather
-// than carried in the envelope, use [DecryptWithCEK] and no unwrapper.)
+// one per key with [NewECDHESUnwrapper], [NewA256KWUnwrapper] or
+// [NewHPKEUnwrapper], and combine several with [MultiUnwrapper]. (When the CEK
+// is supplied out of band rather than carried in the envelope, use
+// [DecryptWithCEK] and no unwrapper.)
 //
 // Recipients are tried in envelope order, and each against the keys that may
 // hold it, until one unwraps:
@@ -27,13 +30,14 @@ import (
 //     tried.
 //   - A recipient without a kid is tried with every key, in the order given.
 //
-// A key that fails the key-wrap integrity check is not an error: the next
-// candidate is tried. At most [MaxUnwrapAttempts] unwraps are attempted per
+// A wrong key is not an error: the next candidate is tried. For A256KW and
+// ECDH-ES+A256KW a wrong key fails the key-wrap integrity check; for HPKE it
+// fails the AEAD open. At most [MaxUnwrapAttempts] unwraps are attempted per
 // call.
 //
 // RecipientUnwrapper is a sealed interface: the only implementations are the
-// ones constructed by [NewECDHESUnwrapper], [NewA256KWUnwrapper] and
-// [MultiUnwrapper], mirroring the wrap side.
+// ones constructed by [NewECDHESUnwrapper], [NewA256KWUnwrapper],
+// [NewHPKEUnwrapper] and [MultiUnwrapper], mirroring the wrap side.
 type RecipientUnwrapper interface {
 	// keys returns the keys this unwrapper holds, in try order.
 	keys() []unwrapKey
@@ -46,8 +50,24 @@ type unwrapKey interface {
 	// alg returns the key-wrap algorithm the key recovers CEKs for.
 	alg() int64
 	// unwrap recovers the CEK from a recipient of the key's algorithm. A wrong
-	// key fails with an error wrapping [aeskw.ErrIntegrity].
+	// key fails with an error wrapping errKeyMismatch.
 	unwrap(r *cose.Recipient) ([]byte, error)
+}
+
+// errKeyMismatch marks an unwrap failure that means "not this key": the
+// recipient is well formed but was wrapped to a different key. recoverCEK
+// moves on to the next candidate on it, and stops on any other error. An
+// A256KW or ECDH-ES+A256KW mismatch also wraps aeskw.ErrIntegrity; an HPKE
+// mismatch wraps hpkekw.ErrOpen.
+var errKeyMismatch = errors.New("fee: recipient was wrapped to a different key")
+
+// keyMismatch marks err as a key mismatch when it wraps one of the
+// sub-package errors that mean the key was wrong.
+func keyMismatch(err error) error {
+	if errors.Is(err, aeskw.ErrIntegrity) || errors.Is(err, hpkekw.ErrOpen) {
+		return fmt.Errorf("%w: %w", errKeyMismatch, err)
+	}
+	return err
 }
 
 // MaxUnwrapAttempts bounds how many recipient unwraps one [Decrypt] or
@@ -93,7 +113,7 @@ func (u *ecdhESUnwrapper) unwrap(r *cose.Recipient) ([]byte, error) {
 		WrappedCEK:         r.Ciphertext,
 	}, protected)
 	if err != nil {
-		return nil, fmt.Errorf("fee: ECDH-ES+A256KW unwrap: %w", err)
+		return nil, fmt.Errorf("fee: ECDH-ES+A256KW unwrap: %w", keyMismatch(err))
 	}
 	return cek, nil
 }
@@ -152,7 +172,51 @@ func (u *a256kwUnwrapper) alg() int64        { return cose.AlgA256KW }
 func (u *a256kwUnwrapper) unwrap(r *cose.Recipient) ([]byte, error) {
 	cek, err := aeskw.Unwrap(u.kek, r.Ciphertext)
 	if err != nil {
-		return nil, fmt.Errorf("fee: A256KW unwrap: %w", err)
+		return nil, fmt.Errorf("fee: A256KW unwrap: %w", keyMismatch(err))
+	}
+	return cek, nil
+}
+
+// hpkeUnwrapper recovers a CEK wrapped with HPKE using an MLKEM1024-P384
+// private key.
+type hpkeUnwrapper struct {
+	kid  []byte
+	priv hpke.PrivateKey
+}
+
+// NewHPKEUnwrapper returns a [RecipientUnwrapper] that recovers a CEK wrapped
+// by [NewHPKERecipient] to the public key of priv. kid is the recipient key id
+// — the same value passed to [NewHPKERecipient] — or nil for a key without
+// one, which is tried against every HPKE recipient. priv must be an
+// MLKEM1024-P384 key (KEM id 0x0051), for example one rebuilt with
+// hpke.NewHybridPrivateKey from its ML-KEM-1024 seed and P-384 scalar.
+func NewHPKEUnwrapper(kid []byte, priv hpke.PrivateKey) RecipientUnwrapper {
+	return &hpkeUnwrapper{kid: kid, priv: priv}
+}
+
+func (u *hpkeUnwrapper) keys() []unwrapKey { return []unwrapKey{u} }
+func (u *hpkeUnwrapper) keyID() []byte     { return u.kid }
+func (u *hpkeUnwrapper) alg() int64        { return algHPKEMLKEM1024P384 }
+
+func (u *hpkeUnwrapper) unwrap(r *cose.Recipient) ([]byte, error) {
+	enc, ok := r.Headers.Unprotected.Bytes(labelHPKEEnc)
+	if !ok {
+		return nil, fmt.Errorf("%w: HPKE recipient missing encapsulated key", ErrMalformedEnvelope)
+	}
+	// The protected header is part of the HPKE info, taken from the wire as
+	// received, so a sender whose encoder differs from ours still unwraps.
+	protected, err := r.Headers.ProtectedBytes()
+	if err != nil {
+		return nil, fmt.Errorf("%w: HPKE recipient protected header: %v", ErrMalformedEnvelope, err)
+	}
+	// validateRecipient has accepted the recipient, and Decrypt has checked
+	// that the body algorithm is chunked AES-256-GCM-STREAM, the next layer.
+	cek, err := hpkekw.Unwrap(u.priv, enc, r.Ciphertext, protected, algChunkedAES256GCMStream)
+	if err != nil {
+		if errors.Is(err, hpkekw.ErrMalformedEnc) {
+			return nil, fmt.Errorf("%w: HPKE recipient: %v", ErrMalformedEnvelope, err)
+		}
+		return nil, fmt.Errorf("fee: HPKE unwrap: %w", keyMismatch(err))
 	}
 	return cek, nil
 }
@@ -184,10 +248,10 @@ func MultiUnwrapper(unwrappers ...RecipientUnwrapper) RecipientUnwrapper {
 func (m multiUnwrapper) keys() []unwrapKey { return m }
 
 // recoverCEK recovers the CEK from an envelope's recipients with the keys u
-// holds, in the order [RecipientUnwrapper] documents. A key that fails the
-// key-wrap integrity check moves on to the next candidate; any other unwrap
+// holds, in the order [RecipientUnwrapper] documents. A wrong key (an error
+// wrapping errKeyMismatch) moves on to the next candidate; any other unwrap
 // failure is returned at once. If no candidate unwraps it returns
-// [ErrNoMatchingRecipient], wrapping the last integrity failure if there was
+// [ErrNoMatchingRecipient], wrapping the last key-mismatch failure if there was
 // one, and [ErrUnwrapAttemptLimit] once [MaxUnwrapAttempts] unwraps have
 // failed. The recipients must already have passed [validateRecipients].
 func recoverCEK(recipients []*cose.Recipient, u RecipientUnwrapper) ([]byte, error) {
@@ -209,7 +273,7 @@ func recoverCEK(recipients []*cose.Recipient, u RecipientUnwrapper) ([]byte, err
 			if err == nil {
 				return cek, nil
 			}
-			if !errors.Is(err, aeskw.ErrIntegrity) {
+			if !errors.Is(err, errKeyMismatch) {
 				return nil, err
 			}
 			lastErr = err
@@ -247,6 +311,10 @@ var recipientUnderstoodLabels = map[int64]bool{
 	cose.HeaderLabelAlg: true, cose.HeaderLabelKID: true,
 }
 
+// hpkeWrappedSize is the wire length of an HPKE-wrapped CEK: the 32-byte key
+// plus the 16-byte AES-256-GCM tag.
+const hpkeWrappedSize = aesstream.KeySize + hpkekw.Overhead
+
 // a256kwWrappedSize is the wire length of an A256KW-wrapped CEK: the 32-byte key
 // plus RFC 3394's 8-byte integrity block. ECDH-ES+A256KW wraps with A256KW too,
 // so it applies to both recipient algorithms.
@@ -274,8 +342,11 @@ func validateRecipients(recipients []*cose.Recipient) error {
 // empty (RFC 9053 §6.2.1), so its alg is unprotected. An ECDH-ES+A256KW
 // recipient's alg is protected, since those bytes feed its key derivation, and
 // it carries a valid X25519 ephemeral key. Both wrap the CEK to exactly 40
-// bytes. A recipient that passes can fail to unwrap only by being wrapped under
-// a different key.
+// bytes. An HPKE recipient's alg and kid are protected, since those bytes feed
+// its key schedule; its encapsulated key is an unprotected byte string of
+// exactly 1665 bytes with a valid P-384 part; it carries no psk_id; and its
+// wrapped CEK is 48 bytes. A recipient that passes can fail to unwrap only by
+// being wrapped under a different key.
 func validateRecipient(r *cose.Recipient) error {
 	// COSE allows a null recipient ciphertext, but every FEE recipient carries
 	// a wrapped key, so it must be a byte string whatever the algorithm. cose
@@ -337,6 +408,42 @@ func validateRecipient(r *cose.Recipient) error {
 		if len(r.Ciphertext) != a256kwWrappedSize {
 			return fmt.Errorf("%w: ECDH-ES+A256KW wrapped key is %d bytes, want %d", ErrMalformedEnvelope, len(r.Ciphertext), a256kwWrappedSize)
 		}
+	case algHPKEMLKEM1024P384:
+		if err := validateHPKERecipient(r, algProtected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateHPKERecipient applies the HPKE rules [validateRecipient] lists.
+func validateHPKERecipient(r *cose.Recipient, algProtected bool) error {
+	h := r.Headers
+	if !algProtected {
+		return fmt.Errorf("%w: HPKE recipient algorithm must be protected", ErrMalformedEnvelope)
+	}
+	if h.Unprotected.Has(cose.HeaderLabelKID) {
+		return fmt.Errorf("%w: HPKE recipient kid must be protected", ErrMalformedEnvelope)
+	}
+	if h.Protected.Has(labelHPKEEnc) {
+		return fmt.Errorf("%w: HPKE encapsulated key must be unprotected", ErrMalformedEnvelope)
+	}
+	if h.Protected.Has(labelHPKEPSKID) || h.Unprotected.Has(labelHPKEPSKID) {
+		return fmt.Errorf("%w: HPKE recipient carries a psk_id; FEE uses base mode only", ErrMalformedEnvelope)
+	}
+	v, ok := h.Unprotected.Get(labelHPKEEnc)
+	if !ok {
+		return fmt.Errorf("%w: HPKE recipient missing encapsulated key", ErrMalformedEnvelope)
+	}
+	enc, ok := v.([]byte)
+	if !ok {
+		return fmt.Errorf("%w: HPKE encapsulated key is not a byte string", ErrMalformedEnvelope)
+	}
+	if err := hpkekw.CheckEnc(enc); err != nil {
+		return fmt.Errorf("%w: HPKE recipient: %v", ErrMalformedEnvelope, err)
+	}
+	if len(r.Ciphertext) != hpkeWrappedSize {
+		return fmt.Errorf("%w: HPKE wrapped key is %d bytes, want %d", ErrMalformedEnvelope, len(r.Ciphertext), hpkeWrappedSize)
 	}
 	return nil
 }

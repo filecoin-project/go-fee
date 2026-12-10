@@ -23,7 +23,9 @@
 // requires. Both implementations unwrap it, with or without a kid. An
 // ECDH-ES+A256KW entry is [ {1: -31}, {? 4: kid, -1: ephemeralKey}, wrappedKey ];
 // the reference has no ECDH-ES unwrap, so that one is asserted on the Go side
-// only, in vectors_test.go.
+// only, in vectors_test.go. An HPKE entry is
+// [ {1: -65794, ? 4: kid}, {-4: enc}, wrappedKey ]; the reference has no HPKE
+// and skips it, and the Go side unwraps it with the fixed key in meta.json.
 //
 // Fixtures live under testdata/<name>/ as blob.bin, plaintext.bin and
 // meta.json. TestVectors reads and verifies every fixture. The Go-produced
