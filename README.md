@@ -586,10 +586,11 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
   MLKEM1024-P384 (0x0051), KDF SHAKE256 (0x0011) and AEAD AES-256-GCM. This is
   the HPKE-10-KE suite of draft-ietf-cose-hpke-pq-pqt-01, whose algorithm value
   is still TBD (the draft assumes 59); FEE writes −65794 until IANA assigns
-  one. The suite allows PSK mode as well; FEE allows base mode only. `alg` and
-  `kid` are protected; the 1665-byte encapsulated key is unprotected at −4; the
-  wrapped CEK is 48 bytes; psk_id (−5) must be absent. The labels −4 and −5 are
-  the values draft-ietf-cose-hpke-27 assumes, pending IANA assignment. The HPKE info is the
+  one. COSE-HPKE (draft-ietf-cose-hpke-27 §3) allows PSK mode with this
+  algorithm; FEE allows base mode only. `alg` and `kid` are protected; the
+  1665-byte encapsulated key is unprotected at −4; the wrapped CEK is 48 bytes;
+  psk_id (−5) must be absent. The labels −4 and −5 are the values
+  draft-ietf-cose-hpke-27 assumes, pending IANA assignment. The HPKE info is the
   deterministic CBOR of `["HPKE Recipient", -65793, recipientProtected, h'']`,
   with the recipient's protected bytes as received, and the aad is empty.
 - **Envelope processing** — every CBOR item, including the serialized protected

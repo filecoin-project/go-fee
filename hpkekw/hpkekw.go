@@ -7,8 +7,9 @@
 //     with ECDH over P-384, so the wrap holds as long as either half does.
 //   - KDF SHAKE256 (0x0011, draft-ietf-hpke-pq), a one-stage KDF.
 //   - AEAD AES-256-GCM (0x0002).
-//   - Base mode (no PSK, no sender authentication). The suite allows PSK mode
-//     too; base mode only is FEE's choice.
+//   - Base mode (no PSK, no sender authentication). COSE-HPKE
+//     (draft-ietf-cose-hpke-27 §3) allows PSK mode with this algorithm; base
+//     mode only is FEE's choice.
 //
 // The HPKE info is the COSE-HPKE Recipient_structure, in RFC 8949 core
 // deterministic CBOR:
