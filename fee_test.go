@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"math"
 	"strconv"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/filecoin-project/go-fee"
 	"github.com/filecoin-project/go-fee/aeskw"
@@ -1348,6 +1350,159 @@ func TestAppMetadataNesting(t *testing.T) {
 	blob = sealEnvelope(t, bodyHeader().Set(labelAppMetadata, map[any]any{"x": nested(300)}), plaintext, cek)
 	_, err = fee.DecryptWithCEK(bytes.NewReader(blob), cek)
 	require.ErrorIs(t, err, cose.ErrMalformed, "300 levels are refused")
+}
+
+// TestWithAppMetadataWritten: WithAppMetadata writes the metadata to the
+// protected header on both encrypt entry points, in the form a reader decodes
+// it to, and that form can be written again unchanged.
+func TestWithAppMetadataWritten(t *testing.T) {
+	cek, plaintext := newCEK(t), patternBytes(aesstream.MinChunkSize+7)
+	metadata := map[string]any{
+		"text":      "salt",
+		"int":       -7,
+		"uint":      uint16(7),
+		"bool":      true,
+		"null":      nil,
+		"bytes":     []byte{0x01, 0x55},
+		"array":     []any{int8(1), "two"},
+		"map":       map[string]any{"a": 1},
+		"decoded":   map[any]any{"k": int64(2), int64(3): "v"},
+		"nil bytes": []byte(nil),
+		"nil array": []any(nil),
+		"nil map":   map[string]any(nil),
+	}
+	want := map[any]any{
+		"text":      "salt",
+		"int":       int64(-7),
+		"uint":      int64(7),
+		"bool":      true,
+		"null":      nil,
+		"bytes":     []byte{0x01, 0x55},
+		"array":     []any{int64(1), "two"},
+		"map":       map[any]any{"a": int64(1)},
+		"decoded":   map[any]any{"k": int64(2), int64(3): "v"},
+		"nil bytes": []byte{},
+		"nil array": []any{},
+		"nil map":   map[any]any{},
+	}
+	written := func(t *testing.T, blob []byte) (any, bool) {
+		t.Helper()
+		env, _, err := cose.Decode(blob, cose.WithExpectedType(fee.EnvelopeType))
+		require.NoError(t, err)
+		return env.Headers.Protected.Get(labelAppMetadata)
+	}
+
+	t.Run("EncryptWithCEK", func(t *testing.T) {
+		blob, _ := encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(metadata))
+		got, ok := written(t, blob)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+
+		r, err := fee.DecryptWithCEK(bytes.NewReader(blob), cek)
+		require.NoError(t, err)
+		decrypted, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, plaintext, decrypted)
+
+		// What a reader decoded is accepted as it is.
+		decoded := map[string]any{}
+		for k, v := range got.(map[any]any) {
+			decoded[k.(string)] = v
+		}
+		blob, _ = encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(decoded))
+		got, ok = written(t, blob)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("Encrypt", func(t *testing.T) {
+		key := newX25519Key(t)
+		blob, err := encrypt(t, plaintext,
+			[]fee.Recipient{fee.NewECDHESRecipient(ecdhKID, key.PublicKey())}, fee.WithAppMetadata(metadata))
+		require.NoError(t, err)
+		got, ok := written(t, blob)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+		require.Equal(t, plaintext, decryptAll(t, blob, fee.NewECDHESUnwrapper(ecdhKID, key)))
+	})
+
+	t.Run("nil is omitted, empty is written", func(t *testing.T) {
+		blob, _ := encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(nil))
+		_, ok := written(t, blob)
+		require.False(t, ok)
+
+		blob, _ = encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(map[string]any{}))
+		got, ok := written(t, blob)
+		require.True(t, ok)
+		require.Equal(t, map[any]any{}, got)
+	})
+}
+
+// readCounter is a plaintext source that records how often it was read.
+type readCounter struct{ reads int }
+
+func (r *readCounter) Read([]byte) (int, error) {
+	r.reads++
+	return 0, io.EOF
+}
+
+// labelText is a named string type, which WithAppMetadata does not accept.
+type labelText string
+
+// TestWithAppMetadataRejectsInvalid: metadata that holds a type which is not
+// supported, or a value no decrypt path would accept, fails the encrypt call
+// with ErrInvalidAppMetadata before any plaintext is read.
+func TestWithAppMetadataRejectsInvalid(t *testing.T) {
+	self := map[string]any{}
+	self["self"] = self
+	for name, metadata := range map[string]map[string]any{
+		"float":                 {"x": 1.5},
+		"time":                  {"x": time.Unix(0, 0)},
+		"struct":                {"x": struct{ A int }{1}},
+		"pointer":               {"x": new(int)},
+		"named type":            {"x": labelText("s")},
+		"typed slice":           {"x": []string{"a"}},
+		"boolean map key":       {"x": map[any]any{true: 1}},
+		"repeated map key":      {"x": map[any]any{int(1): "a", int64(1): "b"}},
+		"contains itself":       self,
+		"integer above 2^53-1":  {"x": int64(1) << 53},
+		"integer below -2^53+1": {"x": -(int64(1) << 53)},
+		"unsigned above int64":  {"x": uint64(math.MaxUint64)},
+		"invalid UTF-8 value":   {"x": "\xff"},
+		"invalid UTF-8 key":     {"\xff": 1},
+		"131073 array elements": {"x": make([]any, 131073)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plaintext := &readCounter{}
+			_, _, err := fee.EncryptWithCEK(plaintext, newCEK(t), nil, fee.WithAppMetadata(metadata))
+			require.ErrorIs(t, err, fee.ErrInvalidAppMetadata)
+			require.NotErrorIs(t, err, fee.ErrMalformedEnvelope)
+			require.Zero(t, plaintext.reads, "plaintext was read")
+		})
+	}
+}
+
+// TestWithAppMetadataNestingLimit: WithAppMetadata accepts metadata nested as
+// deeply as a decrypt path reads it, and no deeper.
+func TestWithAppMetadataNestingLimit(t *testing.T) {
+	cek, plaintext := newCEK(t), patternBytes(100)
+	nested := func(depth int) map[string]any {
+		var v any = int64(1)
+		for range depth {
+			v = []any{v}
+		}
+		return map[string]any{"x": v}
+	}
+
+	blob, _ := encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(nested(254)))
+	r, err := fee.DecryptWithCEK(bytes.NewReader(blob), cek)
+	require.NoError(t, err, "254 levels are read back")
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, plaintext, got)
+
+	_, _, err = fee.EncryptWithCEK(bytes.NewReader(plaintext), cek, nil, fee.WithAppMetadata(nested(255)))
+	require.ErrorIs(t, err, fee.ErrInvalidAppMetadata, "255 levels are refused")
 }
 
 // TestDecryptRejectsBodyLabelOverlap: no label may appear in both the body's

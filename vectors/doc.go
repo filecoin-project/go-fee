@@ -11,7 +11,7 @@
 //	envelope    = 16([protected, unprotected, null])                for no recipients
 //	            | 96([protected, unprotected, null, recipients])    with recipients
 //	protected   = {1: alg, 16: "application/vnd.filecoin-encryption+cose", 5: baseNonce,
-//	               -1: chunkSize, ? -65789: plaintextLength}
+//	               -1: chunkSize, ? -65789: plaintextLength, ? -65792: appMetadata}
 //	unprotected = {}
 //	alg         = -65793  (chunked AES-256-GCM-STREAM)
 //	body AAD    = [ context, protected, "" ]      context per RFC 9052 §5.3:
