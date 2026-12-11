@@ -38,6 +38,10 @@ const (
 	labelChunkSize       = int64(-1)
 	labelPlaintextLength = int64(-65789)
 
+	// labelAppMetadata is the protected header label carrying application
+	// metadata, a string-keyed map (optional).
+	labelAppMetadata = int64(-65792)
+
 	// algHPKE is the private-use COSE algorithm id for the HPKE-10-KE
 	// (MLKEM1024-P384, SHAKE256, AES-256-GCM) Key Encryption recipient,
 	// and labelHPKEEnc the unprotected label of its encapsulated key.
@@ -138,8 +142,9 @@ func chunkCountFor(nPlain, chunkSize int) int {
 // chunked AES-256-GCM-STREAM body cipher. recipients==nil yields a COSE_Encrypt0
 // (tag 16); a non-empty recipients slice yields a COSE_Encrypt (tag 96). The
 // body AAD is the envelope's own Enc_structure, so its context tracks the form
-// (recipient presence) with no separate selection.
-func composeFEE(plaintext, cek, baseNonce []byte, chunkSize int, recipients []*cose.Recipient) ([]byte, int, error) {
+// (recipient presence) with no separate selection. A non-nil appMetadata is
+// written to the protected header.
+func composeFEE(plaintext, cek, baseNonce []byte, chunkSize int, recipients []*cose.Recipient, appMetadata map[string]any) ([]byte, int, error) {
 	chunkCount := chunkCountFor(len(plaintext), chunkSize)
 	headers := cose.Headers{
 		Protected: cose.Header{}.
@@ -149,6 +154,9 @@ func composeFEE(plaintext, cek, baseNonce []byte, chunkSize int, recipients []*c
 			Set(labelChunkSize, int64(chunkSize)).
 			Set(labelPlaintextLength, int64(len(plaintext))),
 		Unprotected: cose.Header{},
+	}
+	if appMetadata != nil {
+		headers.Protected.Set(labelAppMetadata, appMetadata)
 	}
 
 	// Recipient presence selects the form: nil/empty -> COSE_Encrypt0 (tag 16),
@@ -369,6 +377,53 @@ type vectorMeta struct {
 	CEKHex       string          `json:"cek_hex"`
 	BaseNonceHex string          `json:"base_nonce_hex,omitempty"`
 	Recipients   []recipientMeta `json:"recipients,omitempty"`
+	// AppMetadata is the application metadata the protected header carries,
+	// as JSON; absent when the envelope has none.
+	AppMetadata json.RawMessage `json:"app_metadata,omitempty"`
+}
+
+// vectorAppMetadata is the application metadata the app-metadata fixtures
+// carry. driver.ts holds the same value.
+func vectorAppMetadata() map[string]any {
+	return map[string]any{
+		"salt":   "5f1c9a0be2d74c33a8f06b12d9e4c7a1",
+		"v":      int64(2),
+		"scope":  map[string]any{"group": "team/a", "tags": []any{"x", "y"}},
+		"sealed": true,
+		"note":   nil,
+	}
+}
+
+// jsonMetadata returns decoded application metadata in a form encoding/json
+// marshals: every map keyed by strings.
+func jsonMetadata(v any) (any, error) {
+	switch x := v.(type) {
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			key, ok := k.(string)
+			if !ok {
+				return nil, fmt.Errorf("metadata key %v is not a string", k)
+			}
+			j, err := jsonMetadata(e)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = j
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			j, err := jsonMetadata(e)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = j
+		}
+		return out, nil
+	}
+	return v, nil
 }
 
 const testdataDir = "testdata"

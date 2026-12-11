@@ -82,21 +82,30 @@ func (m BodyDescriptor) params() (bodyParams, error) {
 		return bodyParams{}, fmt.Errorf("%w: missing AAD", ErrInvalidDescriptor)
 	}
 
-	// The AAD carries the protected header the encoder bound into every chunk,
-	// and is held to the rules of an envelope's body header.
-	_, protected, externalAAD, err := cose.ParseEncStructure(m.AAD)
+	body, err := aadBodyParams(m.AAD)
 	if err != nil {
-		return bodyParams{}, fmt.Errorf("%w: AAD: %w", ErrInvalidDescriptor, err)
+		return bodyParams{}, fmt.Errorf("%w: %w", ErrInvalidDescriptor, err)
+	}
+	return body, nil
+}
+
+// aadBodyParams holds an Enc_structure AAD to the rules of an envelope's body
+// header and returns the body parameters its protected header declares. The
+// AAD carries the protected header the encoder bound into every chunk.
+func aadBodyParams(aad []byte) (bodyParams, error) {
+	_, protected, externalAAD, err := cose.ParseEncStructure(aad)
+	if err != nil {
+		return bodyParams{}, fmt.Errorf("AAD: %w", err)
 	}
 	if len(externalAAD) != 0 {
-		return bodyParams{}, fmt.Errorf("%w: AAD has external AAD, which FEE does not use", ErrInvalidDescriptor)
+		return bodyParams{}, errors.New("AAD has external AAD, which FEE does not use")
 	}
 	if typ, _ := protected.Text(cose.HeaderLabelType); typ != EnvelopeType {
-		return bodyParams{}, fmt.Errorf("%w: AAD envelope type is %q, want %q", ErrInvalidDescriptor, typ, EnvelopeType)
+		return bodyParams{}, fmt.Errorf("AAD envelope type is %q, want %q", typ, EnvelopeType)
 	}
 	body, err := validateBodyParams(&cose.Envelope{Headers: cose.Headers{Protected: protected, Unprotected: cose.Header{}}})
 	if err != nil {
-		return bodyParams{}, fmt.Errorf("%w: AAD: %w", ErrInvalidDescriptor, err)
+		return bodyParams{}, fmt.Errorf("AAD: %w", err)
 	}
 	return body, nil
 }
