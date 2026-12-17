@@ -240,6 +240,38 @@ func PlaintextSize(blob io.ReaderAt, blobSize int64) (int64, error) {
 	return checkedPlaintextSize(blobSize, headerLen, body)
 }
 
+// AppMetadata reads the application metadata from a FEE envelope's protected
+// header without a key. As with [WithAppMetadata], nil means the field is
+// absent and an empty map means it is present but empty. Integers decode
+// as int64 and nested maps as map[any]any.
+//
+// blobSize bounds the prefix available to read. A complete envelope suffices.
+// The probe may read ahead into the ciphertext but does not check its length.
+//
+// The result is unauthenticated. Trust it only after a ciphertext chunk from
+// the same object version authenticates against this protected header.
+// [DecryptWithCEK] authenticates chunks when you read from the returned reader.
+func AppMetadata(blob io.ReaderAt, blobSize int64) (map[string]any, error) {
+	env, _, err := decodeHeaderAt(blob, blobSize)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := validateBodyParams(env); err != nil {
+		return nil, err
+	}
+
+	v, ok := env.Headers.Protected.Get(labelAppMetadata)
+	if !ok {
+		return nil, nil
+	}
+	m := v.(map[any]any)
+	metadata := make(map[string]any, len(m))
+	for key, value := range m {
+		metadata[key.(string)] = value
+	}
+	return metadata, nil
+}
+
 // newRangeReader is the shared core of DecryptRange and the envelope-decoding
 // branch of [DecryptRangeWithCEK]: given the decoded envelope, its encoded
 // length, and the content-encryption key, it validates the body parameters,

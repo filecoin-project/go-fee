@@ -1241,6 +1241,8 @@ func TestDecryptRejectsMalformedAppMetadata(t *testing.T) {
 			blob := sealEnvelope(t, bodyHeader().Set(labelAppMetadata, value), plaintext, cek)
 			_, err := fee.DecryptWithCEK(bytes.NewReader(blob), cek)
 			require.ErrorIs(t, err, fee.ErrMalformedEnvelope)
+			_, err = fee.AppMetadata(bytes.NewReader(blob), int64(len(blob)))
+			require.ErrorIs(t, err, fee.ErrMalformedEnvelope)
 		})
 	}
 }
@@ -1398,17 +1400,18 @@ func TestWithAppMetadataWritten(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, want, got)
 
-		r, err := fee.DecryptWithCEK(bytes.NewReader(blob), cek)
+		src := bytes.NewReader(blob)
+		decoded, err := fee.AppMetadata(src, src.Size())
+		require.NoError(t, err)
+		require.Equal(t, want["uint"], decoded["uint"])
+		require.Equal(t, want["map"], decoded["map"])
+
+		r, err := fee.DecryptWithCEK(src, cek)
 		require.NoError(t, err)
 		decrypted, err := io.ReadAll(r)
 		require.NoError(t, err)
 		require.Equal(t, plaintext, decrypted)
 
-		// What a reader decoded is accepted as it is.
-		decoded := map[string]any{}
-		for k, v := range got.(map[any]any) {
-			decoded[k.(string)] = v
-		}
 		blob, _ = encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(decoded))
 		got, ok = written(t, blob)
 		require.True(t, ok)
@@ -1430,11 +1433,17 @@ func TestWithAppMetadataWritten(t *testing.T) {
 		blob, _ := encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(nil))
 		_, ok := written(t, blob)
 		require.False(t, ok)
+		decoded, err := fee.AppMetadata(bytes.NewReader(blob), int64(len(blob)))
+		require.NoError(t, err)
+		require.Nil(t, decoded)
 
 		blob, _ = encryptWithDescriptor(t, plaintext, cek, nil, fee.WithAppMetadata(map[string]any{}))
 		got, ok := written(t, blob)
 		require.True(t, ok)
 		require.Equal(t, map[any]any{}, got)
+		decoded, err = fee.AppMetadata(bytes.NewReader(blob), int64(len(blob)))
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{}, decoded)
 	})
 }
 
@@ -1800,6 +1809,8 @@ func TestDecryptEnvelopeSizeLimit(t *testing.T) {
 	require.ErrorIs(t, err, cose.ErrTooLarge, "DecryptRangeWithCEK")
 	_, err = fee.PlaintextSize(bytes.NewReader(blob), int64(len(blob)))
 	require.ErrorIs(t, err, cose.ErrTooLarge, "PlaintextSize")
+	_, err = fee.AppMetadata(bytes.NewReader(blob), int64(len(blob)))
+	require.ErrorIs(t, err, cose.ErrTooLarge, "AppMetadata")
 }
 
 // TestEncryptEnvelopeSizeLimit: Encrypt refuses an envelope larger than
@@ -1922,6 +1933,10 @@ func TestPlaintextLengthSafeIntegerBound(t *testing.T) {
 	require.NoError(t, rc.Close())
 }
 
+type failingReaderAt struct{ err error }
+
+func (r failingReaderAt) ReadAt([]byte, int64) (int, error) { return 0, r.err }
+
 // TestEnvelopeErrorClassification: an envelope whose bytes are not a valid FEE
 // envelope is ErrMalformedEnvelope on every path, alongside the cose sentinel,
 // while a source that fails partway through the envelope keeps its own error
@@ -1961,6 +1976,9 @@ func TestEnvelopeErrorClassification(t *testing.T) {
 		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "DecryptRange, %s", name)
 		_, err = fee.PlaintextSize(bytes.NewReader(tc.blob), int64(len(tc.blob)))
 		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "PlaintextSize, %s", name)
+		_, err = fee.AppMetadata(bytes.NewReader(tc.blob), int64(len(tc.blob)))
+		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "AppMetadata, %s", name)
+		require.ErrorIs(t, err, tc.also, "AppMetadata, %s", name)
 	}
 
 	boom := errors.New("connection reset")
@@ -1971,6 +1989,9 @@ func TestEnvelopeErrorClassification(t *testing.T) {
 	_, err = fee.DecryptWithCEK(failing(), cek)
 	require.ErrorIs(t, err, boom, "DecryptWithCEK")
 	require.NotErrorIs(t, err, fee.ErrMalformedEnvelope, "DecryptWithCEK")
+	_, err = fee.AppMetadata(failingReaderAt{boom}, int64(len(blob)))
+	require.ErrorIs(t, err, boom, "AppMetadata")
+	require.NotErrorIs(t, err, fee.ErrMalformedEnvelope, "AppMetadata")
 }
 
 // TestSafeIntegersOnly: an integer outside ±(2^53 - 1) anywhere in the
