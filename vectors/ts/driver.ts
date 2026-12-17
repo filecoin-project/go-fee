@@ -8,8 +8,8 @@
 //   node driver.ts [generate|verify|all]   (default: all)
 //
 // generate — encrypt with the reference and write the TS-produced fixtures
-//            (`multi-chunk-ts`, `empty-file-ts`, `kidless-recipient-ts`: TS
-//            seals, Go decrypts). A
+//            (`multi-chunk-ts`, `empty-file-ts`, `kidless-recipient-ts`,
+//            `app-metadata-ts`: TS seals, Go decrypts). A
 //            fixture that already exists on disk is left alone unless
 //            FEE_VECTORS_REGEN=1 is set: the reference draws a random base nonce
 //            per encrypt, so regenerating rewrites a committed blob.
@@ -17,11 +17,14 @@
 //            decrypt a range from the CEK, and unwrap the CEK from each A256KW
 //            recipient with a key that has its kid and with one that has none,
 //            checking the recovered plaintext each time (TS reads the
-//            Go-sealed blobs). Exits non-zero on any mismatch.
+//            Go-sealed blobs). For a fixture that declares application
+//            metadata, also read it from the envelope and compare. Exits
+//            non-zero on any mismatch.
 import * as fee from './vendor/filecoin-encryption-envelope/src/index.ts'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 const HERE = import.meta.dirname
 const TESTDATA = join(HERE, '..', 'testdata')
@@ -63,15 +66,38 @@ async function through(input: Uint8Array, pair: ReadableWritablePair<Uint8Array,
 const collect = async (stream: ReadableStream<Uint8Array>): Promise<Uint8Array> =>
   new Uint8Array(await new Response(stream).arrayBuffer())
 
+// The application metadata the app-metadata fixtures carry. Must match
+// vectorAppMetadata on the Go side (../helpers_test.go).
+const APP_METADATA: fee.AppMetadata = {
+  salt: '5f1c9a0be2d74c33a8f06b12d9e4c7a1',
+  v: 2,
+  scope: { group: 'team/a', tags: ['x', 'y'] },
+  sealed: true,
+  note: null,
+}
+
+// plain returns decoded metadata as JSON-shaped data: the reference decodes a
+// nested map to a Map and the metadata itself to an object with no prototype.
+function plain(value: unknown): unknown {
+  if (value instanceof Map) return Object.fromEntries([...value].map(([k, v]) => [k, plain(v)]))
+  if (Array.isArray(value)) return value.map(plain)
+  if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plain(v)]))
+  }
+  return value
+}
+
 // The TS-produced fixtures. Each carries its own CEK label: no two fixtures may
 // share a CEK, since several are single-chunk and a shared CEK would give them
 // identical chunk-0 nonces (baseNonce ‖ 0 ‖ lastFlag) over different plaintexts.
 // The Go side documents the same rule on testCEK (../helpers_test.go). A
-// fixture with a kekLabel gets one A256KW recipient without a kid (tag 96).
+// fixture with a kekLabel gets one A256KW recipient without a kid (tag 96); one
+// with appMetadata carries it in its protected header.
 const TS_FIXTURES: {
   name: string
   cekLabel: string
   kekLabel?: string
+  appMetadata?: fee.AppMetadata
   description: string
   plaintext: () => Uint8Array
 }[] = [
@@ -96,6 +122,14 @@ const TS_FIXTURES: {
     description:
       'A256KW recipient without a kid, encrypted in filecoin-encryption-envelope (TS); Go unwraps it by trying its key.',
     plaintext: () => new TextEncoder().encode('FEE cross-impl vector: an A256KW recipient with no kid, sealed in TS.\n'),
+  },
+  {
+    name: 'app-metadata-ts',
+    cekLabel: 'fee-cek-ts-app-metadata-v1',
+    appMetadata: APP_METADATA,
+    description:
+      'Application metadata in the protected header, encrypted in filecoin-encryption-envelope (TS); Go reads it and decrypts.',
+    plaintext: () => new TextEncoder().encode('FEE cross-impl vector: application metadata, sealed in TS.\n'),
   },
 ]
 
@@ -125,6 +159,7 @@ async function generateTS(fixture: (typeof TS_FIXTURES)[number]): Promise<void> 
       chunkSize: CHUNK_SIZE,
       contentLength: plaintext.length,
       ...(kek === undefined ? {} : { recipients: [{ alg: ALG_A256KW, kek: new Uint8Array(kek) }] }),
+      ...(fixture.appMetadata === undefined ? {} : { appMetadata: fixture.appMetadata }),
     }),
   )
   const info = await fee.parse(blob)
@@ -150,6 +185,7 @@ async function generateTS(fixture: (typeof TS_FIXTURES)[number]): Promise<void> 
         ...(kek === undefined
           ? {}
           : { recipients: [{ algorithm: ALG_A256KW, kind: 'a256kw', a256kw_kek_hex: toHex(kek) }] }),
+        ...(fixture.appMetadata === undefined ? {} : { app_metadata: fixture.appMetadata }),
       },
       null,
       2,
@@ -166,6 +202,11 @@ async function verifyFixture(meta: any, blob: Uint8Array, expected: Uint8Array):
 
   const whole = await through(blob, fee.decrypt(new Uint8Array(cek)))
   if (!equal(whole, expected)) failures.push('whole-object plaintext does not match')
+
+  if (meta.app_metadata !== undefined) {
+    const info = await fee.parse(blob)
+    if (!isDeepStrictEqual(plain(info.appMetadata), meta.app_metadata)) failures.push('app_metadata does not match')
+  }
 
   // A range from the middle of the object, when it has bytes to address.
   if (expected.length > 0) {

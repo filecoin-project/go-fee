@@ -576,8 +576,9 @@ recipient   = [ h'',          { 1: -5, ? 4: kid }, wrappedKey ]   # A256KW
   encoding, a reader checks it exactly against the blob size and detects any
   truncation, including one inside the final chunk, even when a range never
   reads that chunk (`ErrSizeMismatch`).
-- **Application metadata** (label −65792) — accepted and ignored; this package
-  does not write it.
+- **Application metadata** (label −65792) — a string-keyed map, written only
+  when `fee.WithAppMetadata` is given. It is authenticated with the rest of the
+  protected header, not interpreted, and not encrypted.
 - **A256KW recipients** (alg −5) — the protected header is empty (`h''`) and
   `alg` is unprotected, as RFC 9053 §6.2.1 requires. For A256KW and
   ECDH-ES+A256KW the wrapped CEK is exactly 40 bytes.

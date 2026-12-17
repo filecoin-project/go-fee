@@ -28,6 +28,8 @@ plaintext length at `-65789`, and one encoding per plaintext length (see
 | `kidless-recipient-go` | Go seals → TS decrypts, and unwraps an A256KW recipient that has no kid | tag 96 |
 | `kidless-recipient-ts` | TS seals → Go decrypts, and unwraps an A256KW recipient that has no kid | tag 96 |
 | `hpke-recipient-go` | Go seals an HPKE (MLKEM1024-P384) recipient and an A256KW recipient → TS skips the HPKE recipient and unwraps the A256KW one; Go unwraps both | tag 96 |
+| `app-metadata-go` | Go seals with application metadata → TS reads the metadata and decrypts | tag 16 |
+| `app-metadata-ts` | TS seals with application metadata → Go reads the metadata and decrypts | tag 16 |
 
 Four framing cases are covered: a single chunk, a final partial chunk (the
 multi-chunk fixtures end mid-chunk), the empty file, and a full final chunk
@@ -64,7 +66,8 @@ self-delimiting CBOR; the bytes after it are the STREAM ciphertext.
 envelope    = 16([ protected, unprotected, null ])              # no recipients
             | 96([ protected, unprotected, null, recipients ])  # with recipients
 protected   = { 1: -65793, 16: "application/vnd.filecoin-encryption+cose",
-                5: baseNonce(7B), -1: chunkSize, ? -65789: plaintextLength }
+                5: baseNonce(7B), -1: chunkSize, ? -65789: plaintextLength,
+                ? -65792: appMetadata }
 unprotected = { }
 recipient   = [ h'',        { 1: -5, ? 4: kid }, wrappedKey ]             # A256KW
             | [ { 1: -31 }, { ? 4: kid, -1: ephemeralKey }, wrappedKey ]  # ECDH-ES+A256KW
@@ -83,6 +86,9 @@ recipient   = [ h'',        { 1: -5, ? 4: kid }, wrappedKey ]             # A256
   every chunk. `context` follows the envelope structure per RFC 9052 §5.3:
   `"Encrypt"` for a tag-96 envelope, `"Encrypt0"` for tag-16. AAD interop is
   order-independent: both sides key the AAD off the on-wire raw protected bytes.
+- **Application metadata** — the `app-metadata` fixtures carry a string-keyed
+  map at label `-65792`, recorded as `app_metadata` in `meta.json`. Each
+  implementation reads it from the other's envelope and compares.
 - **Recipients** — an A256KW recipient has an empty protected header (`h''`)
   with `alg` unprotected, as RFC 9053 §6.2.1 requires; both implementations
   unwrap it. ECDH-ES+A256KW carries `alg` protected and is unwrapped on the Go
@@ -113,11 +119,11 @@ run deterministic decrypt/unwrap). To recreate them:
 ```bash
 # Go-produced fixtures (single-chunk-go, multi-chunk-go, empty-file-go,
 # exact-multiple-go, multi-recipient-go, kidless-recipient-go,
-# hpke-recipient-go):
+# hpke-recipient-go, app-metadata-go):
 FEE_VECTORS_REGEN=1 go test ./vectors -run TestGenerate -v
 
 # Missing TS-produced fixtures (multi-chunk-ts, empty-file-ts,
-# kidless-recipient-ts) + verify every
+# kidless-recipient-ts, app-metadata-ts) + verify every
 # fixture under the pinned TypeScript reference:
 ./vectors/pull-synapse-fee.sh
 ```

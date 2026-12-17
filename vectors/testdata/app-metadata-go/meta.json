@@ -1,0 +1,25 @@
+{
+  "name": "app-metadata-go",
+  "producer": "go",
+  "description": "Application metadata in the protected header, encrypted in Go; filecoin-encryption-envelope (TS) reads it and decrypts.",
+  "tag": 16,
+  "algorithm": -65793,
+  "typ": "application/vnd.filecoin-encryption+cose",
+  "chunk_size": 4096,
+  "chunk_count": 1,
+  "cek_hex": "cc55188b683dc38c69678e9ef5f908c1706fa6ca811a01cb5b8b5d693f6222e3",
+  "base_nonce_hex": "baf5c82a5faa4c",
+  "app_metadata": {
+    "note": null,
+    "salt": "5f1c9a0be2d74c33a8f06b12d9e4c7a1",
+    "scope": {
+      "group": "team/a",
+      "tags": [
+        "x",
+        "y"
+      ]
+    },
+    "sealed": true,
+    "v": 2
+  }
+}

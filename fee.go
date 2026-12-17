@@ -60,9 +60,10 @@
 // body protected header carries every FEE content parameter, so the envelope AAD
 // authenticates all of them: the envelope type ([EnvelopeType]), the body
 // algorithm (chunked AES-256-GCM-STREAM), the STREAM base nonce in the COSE iv
-// parameter, the plaintext chunk size and — when the plaintext length is known —
-// the plaintext length. The body unprotected header is empty. These conventions
-// follow FRC-0120 and the FEE cross-implementation vectors (see fee/vectors).
+// parameter, the plaintext chunk size, the plaintext length when it is known,
+// and application metadata when the caller sets it ([WithAppMetadata]). The
+// body unprotected header is empty. These conventions follow FRC-0120 and the
+// FEE cross-implementation vectors (see fee/vectors).
 //
 // # Streaming
 //
@@ -134,7 +135,8 @@ const (
 	// the final chunk.
 	labelPlaintextLength int64 = -65789
 	// labelAppMetadata holds application metadata: a string-keyed map that
-	// this package carries authenticated but neither writes nor interprets.
+	// this package carries authenticated and does not interpret. It is written
+	// only when [WithAppMetadata] is given.
 	labelAppMetadata int64 = -65792
 )
 
@@ -332,12 +334,18 @@ var (
 	// surfaces from the returned reader, and the envelope's declared length
 	// (already written) is not to be trusted.
 	ErrPlaintextLengthMismatch = errors.New("fee: plaintext did not match the declared plaintext length")
+
+	// ErrInvalidAppMetadata means the metadata given to WithAppMetadata holds
+	// a value of an unsupported type, or one that no decrypt path would
+	// accept.
+	ErrInvalidAppMetadata = errors.New("fee: invalid application metadata")
 )
 
 // encryptConfig holds the resolved, optional Encrypt parameters.
 type encryptConfig struct {
 	chunkSize       int
-	plaintextLength int64 // < 0 means unknown (plaintext length omitted)
+	plaintextLength int64          // < 0 means unknown (plaintext length omitted)
+	appMetadata     map[string]any // nil means none (application metadata omitted)
 }
 
 // EncryptOption configures [Encrypt] and [EncryptWithCEK].
@@ -368,6 +376,23 @@ func WithChunkSize(n int) EncryptOption {
 // decryption derives the geometry from the ciphertext length alone.
 func WithPlaintextLength(n int64) EncryptOption {
 	return func(c *encryptConfig) { c.plaintextLength = n }
+}
+
+// WithAppMetadata records m as the envelope's application metadata, in the
+// protected header: for instance the salt a derived CEK was derived with. This
+// package authenticates it and does not interpret it. A nil m is the same as
+// not calling this option; an empty one is written as an empty map.
+//
+// A value may be a string, an integer, a bool, nil, a []byte, a []any, a
+// map[string]any, or a map[any]any keyed by strings and integers. A value of
+// any other type, or one a decrypt path would refuse, fails the encrypt call
+// with [ErrInvalidAppMetadata] before any plaintext is read.
+//
+// The metadata is not encrypted: anyone who holds the blob can read it. It is
+// part of [BodyDescriptor.AAD], so a cached descriptor grows with it, and it
+// counts toward [MaxEnvelopeSize] (cose.ErrTooLarge).
+func WithAppMetadata(m map[string]any) EncryptOption {
+	return func(c *encryptConfig) { c.appMetadata = m }
 }
 
 // Encrypt seals plaintext into a FEE envelope (a COSE_Encrypt, tag 96) addressed
@@ -489,6 +514,14 @@ func encryptStream(plaintext io.Reader, cek []byte, recipients []Recipient, opts
 	if cfg.plaintextLength > MaxPlaintextLength {
 		return nil, BodyDescriptor{}, fmt.Errorf("fee: plaintext length %d exceeds MaxPlaintextLength (%d)", cfg.plaintextLength, int64(MaxPlaintextLength))
 	}
+	var appMetadata map[any]any
+	if cfg.appMetadata != nil {
+		m, err := normalizeAppMetadata(cfg.appMetadata)
+		if err != nil {
+			return nil, BodyDescriptor{}, err
+		}
+		appMetadata = m
+	}
 
 	baseNonce, err := aesstream.NewBaseNonce()
 	if err != nil {
@@ -497,8 +530,9 @@ func encryptStream(plaintext io.Reader, cek []byte, recipients []Recipient, opts
 
 	// The body header is fixed before encryption, and every parameter in it is
 	// protected (authenticated through the Enc_structure AAD): the algorithm,
-	// envelope type, base nonce, chunk size and, when the length is known, the
-	// plaintext length. The unprotected header is empty.
+	// envelope type, base nonce, chunk size, the plaintext length when it is
+	// known, and application metadata when it is set. The unprotected header is
+	// empty.
 	protected := cose.Header{}.
 		Set(cose.HeaderLabelAlg, algChunkedAES256GCMStream).
 		Set(cose.HeaderLabelType, EnvelopeType).
@@ -506,6 +540,9 @@ func encryptStream(plaintext io.Reader, cek []byte, recipients []Recipient, opts
 		Set(labelChunkSize, int64(cfg.chunkSize))
 	if cfg.plaintextLength >= 0 {
 		protected.Set(labelPlaintextLength, cfg.plaintextLength)
+	}
+	if appMetadata != nil {
+		protected.Set(labelAppMetadata, appMetadata)
 	}
 	headers := cose.Headers{
 		Protected:   protected,
@@ -543,6 +580,11 @@ func encryptStream(plaintext io.Reader, cek []byte, recipients []Recipient, opts
 	// plaintext is read.
 	if len(header) > MaxEnvelopeSize {
 		return nil, BodyDescriptor{}, fmt.Errorf("fee: envelope is %d bytes, over the %d-byte limit: %w", len(header), MaxEnvelopeSize, cose.ErrTooLarge)
+	}
+	if appMetadata != nil {
+		if _, err := aadBodyParams(aad); err != nil {
+			return nil, BodyDescriptor{}, fmt.Errorf("%w: no decrypt path would accept it: %v", ErrInvalidAppMetadata, err)
+		}
 	}
 
 	// Every fallible step above has succeeded, so the body cipher can be

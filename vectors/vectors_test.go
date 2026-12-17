@@ -5,8 +5,10 @@ import (
 	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"testing/cryptotest"
 
@@ -37,6 +39,9 @@ import (
 //	                   skips the first and unwraps the second. Go unwraps the
 //	                   HPKE recipient with the pinned key, which fixes the
 //	                   MLKEM1024-P384 construction across Go releases.
+//	app-metadata-go   Go seals an envelope with application metadata in its
+//	                   protected header; the TS reference reads the metadata.
+//	app-metadata-ts   the TS reference seals the same; Go reads the metadata.
 //
 // The empty file is its own framing case in both directions: it encodes as one
 // empty final chunk, so the whole body is a bare 16-byte tag.
@@ -49,6 +54,8 @@ var coreVectors = map[string]string{
 	"kidless-recipient-go": "go",
 	"kidless-recipient-ts": "ts",
 	"hpke-recipient-go":    "go",
+	"app-metadata-go":      "go",
+	"app-metadata-ts":      "ts",
 }
 
 // TestVectors verifies that this Go implementation decrypts every committed
@@ -90,6 +97,18 @@ func TestVectors(t *testing.T) {
 			require.Equal(t,
 				aesstream.EncryptedSize(int64(len(f.plaintext)), p.chunkSize),
 				int64(len(p.ciphertext)), "ciphertext framing")
+
+			// Application metadata is in the protected header exactly when the
+			// fixture declares it, and is what the fixture declares.
+			metadata, ok := p.headers.Protected.Get(labelAppMetadata)
+			require.Equal(t, f.meta.AppMetadata != nil, ok, "app_metadata present")
+			if ok {
+				v, err := jsonMetadata(metadata)
+				require.NoError(t, err)
+				got, err := json.Marshal(v)
+				require.NoError(t, err)
+				require.JSONEq(t, string(f.meta.AppMetadata), string(got), "app_metadata")
+			}
 
 			// The fee package reads the fixture too, so it cannot drift from
 			// the wire format these helpers pin.
@@ -324,6 +343,57 @@ func TestGenerate(t *testing.T) {
 			"HPKE-10-KE (MLKEM1024-P384, SHAKE256, AES-256-GCM) recipient with the pinned key, then an A256KW recipient, encrypted in Go; filecoin-encryption-envelope skips the HPKE recipient and unwraps the A256KW one.",
 			[]byte("FEE cross-impl vector: a hybrid post-quantum HPKE recipient beside an A256KW one.\n"))
 	})
+
+	// Application metadata in the protected header (tag 16).
+	genGoAppMetadata(t, "app-metadata-go",
+		"Application metadata in the protected header, encrypted in Go; filecoin-encryption-envelope (TS) reads it and decrypts.",
+		[]byte("FEE cross-impl vector: application metadata in the protected header.\n"))
+}
+
+func genGoAppMetadata(t *testing.T, name, desc string, plaintext []byte) {
+	t.Helper()
+	cek, baseNonce := testCEK(name), testBaseNonce()
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, nil, vectorAppMetadata())
+	require.NoError(t, err)
+	metadata, err := json.Marshal(vectorAppMetadata())
+	require.NoError(t, err)
+	m := vectorMeta{
+		Name: name, Producer: "go", Description: desc,
+		Tag: cose.TagCOSEEncrypt0, Algorithm: algChunkedStream, Typ: feeTyp,
+		ChunkSize: vectorChunkSize, ChunkCount: chunkCount,
+		CEKHex: hexEncode(cek), BaseNonceHex: hexEncode(baseNonce),
+		AppMetadata: metadata,
+	}
+	require.NoError(t, writeFixture(name, m, blob, plaintext))
+
+	got, err := decryptFEE(blob, cek)
+	require.NoError(t, err)
+	require.Equal(t, plaintext, got)
+	t.Logf("wrote %s (%d bytes, application metadata)", name, len(blob))
+}
+
+// TestAppMetadataOptionMatchesVector ties fee.WithAppMetadata to the
+// app-metadata-go fixture, which is composed from the primitives: the option
+// writes the metadata that fixture carries.
+func TestAppMetadataOptionMatchesVector(t *testing.T) {
+	blob, err := os.ReadFile(filepath.Join(testdataDir, "app-metadata-go", "blob.bin"))
+	require.NoError(t, err)
+	fixture, err := decodeFEE(blob)
+	require.NoError(t, err)
+	want, ok := fixture.headers.Protected.Get(labelAppMetadata)
+	require.True(t, ok, "fixture carries app_metadata")
+
+	r, _, err := fee.EncryptWithCEK(bytes.NewReader(nil), testCEK("app-metadata-option"), nil,
+		fee.WithAppMetadata(vectorAppMetadata()))
+	require.NoError(t, err)
+	sealed, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	written, err := decodeFEE(sealed)
+	require.NoError(t, err)
+	got, ok := written.headers.Protected.Get(labelAppMetadata)
+	require.True(t, ok, "option writes app_metadata")
+	require.Equal(t, want, got)
 }
 
 func genGoHPKERecipient(t *testing.T, name, desc string, plaintext []byte) {
@@ -334,7 +404,7 @@ func genGoHPKERecipient(t *testing.T, name, desc string, plaintext []byte) {
 	a256R, err := a256kwRecipient(cek, a256kwKid)
 	require.NoError(t, err)
 
-	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{hpkeR, a256R})
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{hpkeR, a256R}, nil)
 	require.NoError(t, err)
 
 	priv, seed, scalar, err := testHPKEKey()
@@ -373,7 +443,7 @@ func genGoHPKERecipient(t *testing.T, name, desc string, plaintext []byte) {
 func genGoBody(t *testing.T, name, desc string, plaintext []byte) {
 	t.Helper()
 	cek, baseNonce := testCEK(name), testBaseNonce()
-	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, nil)
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, nil, nil)
 	require.NoError(t, err)
 	m := vectorMeta{
 		Name: name, Producer: "go", Description: desc,
@@ -397,7 +467,7 @@ func genGoMultiRecipient(t *testing.T, name, desc string, plaintext []byte) {
 	a256R, err := a256kwRecipient(cek, a256kwKid)
 	require.NoError(t, err)
 
-	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{ecdhR, a256R})
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{ecdhR, a256R}, nil)
 	require.NoError(t, err)
 
 	tenantPriv, err := testTenantKey()
@@ -435,7 +505,7 @@ func genGoKidlessRecipient(t *testing.T, name, desc string, plaintext []byte) {
 	r, err := a256kwRecipient(cek, "")
 	require.NoError(t, err)
 
-	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{r})
+	blob, chunkCount, err := composeFEE(plaintext, cek, baseNonce, vectorChunkSize, []*cose.Recipient{r}, nil)
 	require.NoError(t, err)
 
 	m := vectorMeta{

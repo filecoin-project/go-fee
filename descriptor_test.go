@@ -269,6 +269,25 @@ func TestDecryptRangeWithCEKAndBodyDescriptorMatchesEnvelopePath(t *testing.T) {
 	}
 }
 
+// TestBodyDescriptorWithAppMetadata: the descriptor of an envelope that carries
+// application metadata validates and serves a range, since the metadata is
+// part of the AAD it caches.
+func TestBodyDescriptorWithAppMetadata(t *testing.T) {
+	const size = 2*rangeChunk + 5
+	plaintext := patternBytes(size)
+	cek := newCEK(t)
+
+	blob, desc := encryptWithDescriptor(t, plaintext, cek, nil, fee.WithChunkSize(rangeChunk),
+		fee.WithAppMetadata(map[string]any{"salt": []byte{1, 2, 3}, "scope": map[string]any{"v": 2}}))
+	require.NoError(t, desc.Validate())
+
+	r, err := fee.DecryptRangeWithCEK(bytes.NewReader(blob), int64(len(blob)), cek, 10, rangeChunk+9, &desc)
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, plaintext[10:rangeChunk+10], got)
+}
+
 // TestBodyDescriptorValidate covers the all-or-nothing rule a store mirrors before
 // persisting a row: a partial record is refused rather than written and
 // discovered unusable on some later read.
