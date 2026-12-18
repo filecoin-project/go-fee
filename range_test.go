@@ -874,6 +874,46 @@ func TestPlaintextSize(t *testing.T) {
 	})
 }
 
+func TestAppMetadataFromHeader(t *testing.T) {
+	want := map[string]any{"data": patternBytes(5000)}
+	recipients := []fee.Recipient{fee.NewA256KWRecipient(a256kwKID, newKEK(t))}
+	blob, desc := encryptWithDescriptor(t, patternBytes(100), newCEK(t), recipients,
+		fee.WithAppMetadata(want), fee.WithPlaintextLength(100))
+
+	header := bytes.NewReader(blob[:desc.HeaderLen])
+	_, err := header.ReadByte()
+	require.NoError(t, err)
+	remaining := header.Len()
+
+	got, err := fee.AppMetadata(header, desc.HeaderLen)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, remaining, header.Len())
+
+	_, err = fee.AppMetadata(header, desc.HeaderLen-1)
+	require.ErrorIs(t, err, fee.ErrMalformedEnvelope)
+	require.Equal(t, remaining, header.Len())
+}
+
+func TestAppMetadataAuthentication(t *testing.T) {
+	cek := newCEK(t)
+	blob, desc := encryptWithDescriptor(t, patternBytes(100), cek, nil,
+		fee.WithAppMetadata(map[string]any{"salt": "original"}))
+	i := bytes.Index(blob[:desc.HeaderLen], []byte("original"))
+	require.NotEqual(t, -1, i)
+	blob[i] = 'O'
+
+	src := bytes.NewReader(blob)
+	got, err := fee.AppMetadata(src, src.Size())
+	require.NoError(t, err)
+	require.Equal(t, "Original", got["salt"])
+
+	r, err := fee.DecryptWithCEK(src, cek)
+	require.NoError(t, err)
+	_, err = io.ReadAll(r)
+	require.ErrorIs(t, err, aesstream.ErrCorrupted)
+}
+
 // TestDecryptRangeMatchesFullDecrypt cross-checks the range path against the
 // whole-object path: for a set of ranges over the same blob, range decryption must
 // agree byte-for-byte with the corresponding slice of a full Decrypt.
@@ -945,16 +985,17 @@ func TestDecryptRejectsUnprotectedBodyHeaders(t *testing.T) {
 		cose.HeaderLabelAlg, cose.HeaderLabelType, cose.HeaderLabelIV,
 		labelChunkSize, labelPlaintextLength, labelAppMetadata,
 	} {
-		env, ciphertext, err := cose.Decode(blob)
-		require.NoError(t, err)
-		env.Headers.Unprotected.Set(label, int64(rangeChunk))
-		header, err := env.Encode()
-		require.NoError(t, err)
-		moved := append(header, ciphertext...)
+		var value any = int64(rangeChunk)
+		if label == labelAppMetadata {
+			value = map[string]any{"salt": "test"}
+		}
+		moved := withUnprotected(t, blob, label, value)
 
-		_, err = fee.DecryptWithCEK(bytes.NewReader(moved), cek)
+		_, err := fee.DecryptWithCEK(bytes.NewReader(moved), cek)
 		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "label %d", label)
 		_, err = fee.PlaintextSize(bytes.NewReader(moved), int64(len(moved)))
+		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "label %d", label)
+		_, err = fee.AppMetadata(bytes.NewReader(moved), int64(len(moved)))
 		require.ErrorIs(t, err, fee.ErrMalformedEnvelope, "label %d", label)
 	}
 }

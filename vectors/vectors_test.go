@@ -108,6 +108,14 @@ func TestVectors(t *testing.T) {
 				got, err := json.Marshal(v)
 				require.NoError(t, err)
 				require.JSONEq(t, string(f.meta.AppMetadata), string(got), "app_metadata")
+
+				fields, err := fee.AppMetadata(bytes.NewReader(f.blob), int64(len(f.blob)))
+				require.NoError(t, err)
+				decoded := make(map[any]any, len(fields))
+				for key, value := range fields {
+					decoded[key] = value
+				}
+				require.Equal(t, metadata, decoded, "fee.AppMetadata")
 			}
 
 			// The fee package reads the fixture too, so it cannot drift from
